@@ -650,3 +650,213 @@ a:hover {
     font-size: 12px;
   }
 }
+
+/* ═══════════════════════════════════════════════════════════════
+   Reel 模式（仿抖音全屏上下刷）
+   ═══════════════════════════════════════════════════════════════ */
+
+/* 浮动入口按钮 */
+#reel-open-btn {
+  position: fixed;
+  bottom: 24px;
+  right: 24px;
+  z-index: 200;
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  background: #fe2c55;
+  color: #fff;
+  font-size: 18px;
+  border: none;
+  cursor: pointer;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 0.15s, box-shadow 0.15s;
+}
+#reel-open-btn:hover {
+  transform: scale(1.08);
+  box-shadow: 0 6px 20px rgba(254, 44, 85, 0.45);
+}
+
+/* 全屏覆盖层 */
+#reel-overlay {
+  display: none;
+  position: fixed;
+  inset: 0;
+  z-index: 600;
+  background: #000;
+}
+#reel-overlay.active {
+  display: block;
+}
+
+/* 垂直滑动容器（scroll-snap） */
+#reel-container {
+  width: 100%;
+  height: 100%;
+  overflow-y: scroll;
+  scroll-snap-type: y mandatory;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+#reel-container::-webkit-scrollbar {
+  display: none;
+}
+
+/* 单个 slide：flex 居中，媒体不超出视口 */
+.reel-slide {
+  width: 100vw;
+  height: 100vh;
+  scroll-snap-align: start;
+  position: relative;
+  overflow: hidden;
+  background: #111;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* 视频：原始比例，允许黑边，不变形，不超出容器 */
+.reel-slide video.reel-video {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  flex-shrink: 0;
+}
+
+/* 图集：横向滑动轨道（占满 slide） */
+.reel-img-track {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  overflow-x: scroll;
+  scroll-snap-type: x mandatory;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  align-self: stretch; /* 在 slide 的 flex 布局中撑满高度 */
+}
+.reel-img-track::-webkit-scrollbar {
+  display: none;
+}
+/* 每张图的容器：flex 居中 */
+.reel-img-item {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 100%;
+  height: 100%;
+  scroll-snap-align: start;
+  overflow: hidden;
+}
+/* 图片：原始比例，允许黑边，不变形，不超出容器 */
+.reel-img-item img {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  flex-shrink: 0;
+}
+
+/* 图集点指示器 */
+.reel-dots {
+  position: absolute;
+  bottom: 96px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 5px;
+  z-index: 3;
+  pointer-events: none;
+}
+.reel-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.4);
+  transition: background 0.2s;
+}
+.reel-dot.active {
+  background: #fff;
+}
+
+/* 底部信息叠加层 */
+.reel-info {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  padding: 72px 16px 28px;
+  background: linear-gradient(transparent, rgba(0, 0, 0, 0.68));
+  color: #fff;
+  z-index: 2;
+  pointer-events: none;
+}
+.reel-nickname {
+  font-weight: 600;
+  font-size: 15px;
+  margin-bottom: 6px;
+  opacity: 0.95;
+}
+.reel-desc {
+  font-size: 13px;
+  line-height: 1.55;
+  opacity: 0.88;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.reel-desc .hashtag {
+  color: #6cf;
+}
+
+/* 关闭 & 静音 按钮 */
+#reel-close-btn,
+#reel-mute-btn {
+  position: fixed;
+  z-index: 700;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.45);
+  color: #fff;
+  border: none;
+  cursor: pointer;
+  font-size: 16px;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+#reel-close-btn.reel-visible,
+#reel-mute-btn.reel-visible {
+  display: flex;
+}
+#reel-close-btn {
+  top: max(16px, env(safe-area-inset-top));
+  left: 16px;
+}
+#reel-mute-btn {
+  top: max(16px, env(safe-area-inset-top));
+  right: 16px;
+}
+
+/* 加载中占位 */
+.reel-loading-slide {
+  width: 100vw;
+  height: 100vh;
+  scroll-snap-align: start;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(255, 255, 255, 0.5);
+  font-size: 14px;
+  background: #111;
+}

@@ -32,9 +32,20 @@
   <div class="lightbox-zoom-hint">滚轮缩放 · 拖拽移动 · ← → 切换 · ESC关闭</div>
 </div>
 
+<!-- Reel 浮动入口按钮 -->
+<button id="reel-open-btn" title="全屏刷视频">&#9654;</button>
+
+<!-- Reel 全屏层 -->
+<div id="reel-overlay">
+  <div id="reel-container"></div>
+  <button id="reel-close-btn" title="关闭">&#10005;</button>
+  <button id="reel-mute-btn" title="静音切换">&#128263;</button>
+</div>
+
 <script src="/js/lazy-loader.js"></script>
 <script src="/js/lightbox.js"></script>
 <script src="/js/app.js"></script>
+<script src="/js/reel.js"></script>
 <script>document.addEventListener('DOMContentLoaded', loadRandomPosts);</script>
 </body>
 </html>
