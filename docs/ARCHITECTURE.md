@@ -18,8 +18,8 @@ TikTokDownloader（抖音下载器）是一个**本地抖音作品资源归档�
 | 层 | 技术 |
 |----|------|
 | 后端语言 | Go 1.25 |
-| HTTP 框架 | Gin (github.com/gin-gonic/gin v1.10) |
-| 数据库 | SQLite（modernc.org/sqlite — 纯 Go 实现，无需 CGO） |
+| HTTP 框架 | Gin (github.com/gin-gonic/gin v1.12.0) |
+| 数据库 | SQLite（modernc.org/sqlite — 纯 Go 实现，无需 CGO；WAL 模式） |
 | 前端 | 纯 HTML + CSS + 原生 JS（ES6），零框架 |
 | 资源嵌入 | `//go:embed`（编译时嵌入 web/ 目录） |
 | 懒加载 | IntersectionObserver + data-src 延迟属性 |
@@ -28,7 +28,7 @@ TikTokDownloader（抖音下载器）是一个**本地抖音作品资源归档�
 
 ```
 TikTokDownloader/
-├── main.go                       # 入口：配置、路由、启动
+├── main.go                       # 入口：配置（默认监听 127.0.0.1，--host/HOST 覆盖）、路由、启动
 ├── go.mod / go.sum               # Go 模块依赖
 ├── build.bat                     # Windows 编译脚本
 ├── data.db                       # SQLite 数据库（运行时生成）
@@ -49,6 +49,7 @@ TikTokDownloader/
 │   │   └── parser.go             # 文件名解析引擎
 │   │       ParseFilename()       — 从文件名提取日期/类型/昵称/描述
 │   │       CollectMediaFiles()   — 扫描目录下所有合法媒体文件
+│   │       CollectMediaFilesChecked() — 带错误返回的媒体文件收集（同步流程实际使用）
 │   │       GroupPosts()          — 按日期+描述+类型分组为 Post
 │   │
 │   ├── scanner/
@@ -64,7 +65,6 @@ TikTokDownloader/
 │   │       GetTimelinePosts()    — 所有用户作品按时间聚合
 │   │       GetRandomPosts()      — 随机抽取作品
 │   │       GetDateIndex()         — 按日期统计（日期导航）
-│   │       fillMedia()           — 批量回填 media 字段
 │   │       fetchPostsCore()      — 通用 post 行扫描
 │   │       metasToPosts()        — postMeta → Post 转换
 │   │       ReplaceUser/InsertPost/InsertMedia — 写入辅助
@@ -74,7 +74,7 @@ TikTokDownloader/
 │   ├── sync/
 │   │   └── sync.go               # 扫描同步流程
 │   │       FullScan()            — 全量扫描 + 写入数据库
-│   │       RunInitialSync()      — 仅当 DB 为空时执行
+│   │       RunInitialSync()      — 读取 DB 空状态并记录日志，随后始终执行 FullScan
 │   │
 │   └── handler/
 │       ├── api.go                # API Handler
@@ -85,7 +85,7 @@ TikTokDownloader/
 │       │   GetTimelinePosts()    — GET /api/timeline
 │       │
 │       └── static.go             # 静态文件 & 媒体文件服务
-│           ServeMedia()          — GET /media/:uid/:file
+│           ServeMedia()          — GET / HEAD /media/:uid/:file
 │
 ├── web/
 │   ├── index.html                # 总索引页（用户卡片网格）
@@ -95,7 +95,8 @@ TikTokDownloader/
 │   │
 │   ├── css/
 │   │   ├── style.css             # 主样式（500+ 行）
-│   │   └── nav.css               # 导航栏样式
+│   │   ├── nav.css               # 导航栏样式
+│   │   └── reel-fixes.css        # Reel 原生 dialog 样式
 │   │
 │   └── js/
 │       ├── app.js                # 前端核心逻辑
@@ -119,11 +120,13 @@ TikTokDownloader/
 │       │   initLazyLoad(root)    — IntersectionObserver 监控 data-src
 │       │   observeLazy(container)— 手动追加元素
 │       │
-│       └── lightbox.js           # 图片/视频灯箱
-│           lbOpen()              — 打开灯箱
-│           closeLightbox()       — 关闭
-│           lbNavigate()          — 左右切换
-│           支持：滚轮缩放、拖拽平移、双指捏合、左滑切换
+│       ├── lightbox.js           # 图片/视频灯箱
+│       │   lbOpen()              — 打开灯箱
+│       │   closeLightbox()       — 关闭
+│       │   lbNavigate()          — 左右切换
+│       │   支持：滚轮缩放、拖拽平移、双指捏合、左滑切换
+│       │
+│       └── reel.js               # 随机推荐页 Reel 全屏浏览
 ```
 
 ## 四、数据流
@@ -175,19 +178,25 @@ YYYY-MM-DD HH.MM.SS-类型-昵称-描述[_序号].扩展名
 ```
 程序启动
   │
-  ├─→ 检查 DB 是否为空
+  ├─→ 启动后台 goroutine：go sync.RunInitialSync(volumeDir)
   │     │
-  │     ├─ 是 → FullScan（同步阻塞）
-  │     │       1. 扫描 VolumeDir → 找所有用户目录
-  │     │       2. 遍历每个用户 → CollectMediaFiles → ParseFilename
-  │     │       3. GroupPosts：按 datetime+desc+type 聚合为 Post
-  │     │       4. 事务写入 SQLite
-  │     │       5. LogSync
+  │     ├─ 检查 DB 是否为空
+  │     │    ├─ 是 → 日志“数据库为空，开始初始扫描...”
+  │     │    └─ 否 → 日志“数据库已有数据，执行后台同步...”
   │     │
-  │     └─ 否 → FullScan（异步 goroutine 后台执行）
+  │     └─ 两种情况都调用 FullScan，且在后台执行，不阻塞 HTTP 服务启动
+  │           1. 扫描 VolumeDir → 找所有用户目录
+  │           2. 遍历每个用户 → CollectMediaFilesChecked → ParseFilename
+  │           3. GroupPosts：按 datetime+desc+type 聚合为 Post
+  │           4. 单事务清空旧索引并写入新索引
+  │           5. LogSync；任一步失败则回滚并保留旧索引
   │
-  └─→ 可选的定时扫描（--scan-interval 30m）
+  ├─→ 可选的定时扫描 goroutine（--scan-interval 30m，0 禁用）→ 到期调用 FullScan
+  │
+  └─→ POST /api/sync 手动触发 FullScan
 ```
+
+启动扫描、定时扫描和手动同步共用同一把非阻塞锁（`sync.TryLock`）：同一时刻只运行一个 `FullScan`，并发调用者立即得到 `sync.ErrBusy`，手动接口将其映射为 `409 Conflict`。同一 UID 对应两个用户目录时，`ScanUsers` 因映射歧义返回错误，扫描拒绝执行并保留旧索引。数据库以 WAL 模式打开（`busy_timeout=5000`），页面与媒体响应均使用私有缓存头；媒体仅在数据库中已登记时才提供，支持 `HEAD`/`Range`，非法或未登记请求统一返回 `404`。
 
 ### 4.4 请求到响应链路（以用户页为例）
 
@@ -209,7 +218,7 @@ handler.GetUserPosts → db.GetUserPosts
   │
   ├─ SELECT COUNT(*) FROM posts WHERE uid = '12345'
   ├─ SELECT nickname FROM users WHERE uid = '12345'
-  ├─ SELECT * FROM posts WHERE uid = '12345' ORDER BY create_time DESC LIMIT 20
+  ├─ SELECT * FROM posts WHERE uid = '12345' ORDER BY create_time DESC, id DESC LIMIT 20
   └─ SELECT * FROM media WHERE post_id IN (...) (批量回填)
   │
   ▼
@@ -286,9 +295,12 @@ loadElement()
 
 | 点 | 措施 |
 |----|------|
-| 路径遍历 | `ServeMedia` 中每步检查 `..`，过滤绝对路径 |
+| 身份认证 | **无内建身份认证或授权**；局域网访问只允许位于可信网络或认证反向代理之后；媒体卷 `VOLUME_DIR` 只允许可信用户写入 |
+| 监听地址 | 默认仅绑定回环地址 `127.0.0.1`；可用 `--host` / `HOST` 显式开放，非回环监听会记录警告 |
+| 路径遍历 | 媒体 UID 必须为纯数字、文件名必须为单个文件名；在 `VolumeDir` 下用 `os.Root` 打开，拒绝符号链接与非普通文件；违规请求统一返回 `404` |
+| 媒体访问范围 | 仅提供 `media` 表中已登记且属于该用户目录的文件，不回退到目录扫描；响应带 `X-Content-Type-Options: nosniff`，`Content-Type` 仅限媒体白名单 |
 | SQL 注入 | 全部使用参数化查询 `?` |
-| 媒体访问范围 | 仅限 VolumeDir 下匹配的用户目录 |
+| 并发同步 | 启动/定时/手动的全量扫描通过锁串行化，手动接口遇忙返回 `409`，失败保留旧索引 |
 | 前端渲染 | 所有用户内容（描述、昵称）均通过 `&gt;/&lt;` 转义 |
 
 ## 七、命名约定

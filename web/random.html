@@ -6,41 +6,44 @@
 <title>随机推荐 · 抖音作品存档</title>
 <link rel="stylesheet" href="/css/style.css">
 <link rel="stylesheet" href="/css/nav.css">
+<link rel="stylesheet" href="/css/reel-fixes.css">
 </head>
 <body>
-<div class="nav-bar">
+<nav class="nav-bar" aria-label="主导航">
   <a href="/" class="nav-item">📁 总索引</a>
-  <a href="/random" class="nav-item active">🎲 随机推荐</a>
+  <a href="/random" class="nav-item active" aria-current="page">🎲 随机推荐</a>
   <a href="/timeline" class="nav-item">📺 最新动态</a>
-</div>
-<div class="header">
-  <h1>随机推荐</h1>
-  <div class="stats" id="feed-stats">加载中...</div>
-</div>
-<div class="container" id="posts-container"></div>
-<div id="sentinel" style="height:1px"></div>
+</nav>
+<main>
+  <div class="header">
+    <h1>随机推荐</h1>
+    <div class="stats" id="feed-stats">加载中...</div>
+  </div>
+  <div class="container" id="posts-container"></div>
+  <div id="sentinel" style="height:1px"></div>
+</main>
 
 <!-- Lightbox -->
 <div class="lightbox" id="lightbox">
-  <button class="lightbox-close" onclick="closeLightbox()">&times;</button>
-  <button class="lightbox-nav lightbox-prev" id="lb-prev" onclick="lbNavigate(-1)">&#8249;</button>
+  <button type="button" class="lightbox-close" onclick="closeLightbox()">&times;</button>
+  <button type="button" class="lightbox-nav lightbox-prev" id="lb-prev" onclick="lbNavigate(-1)">&#8249;</button>
   <div class="lightbox-inner" id="lightbox-inner">
     <div id="lightbox-content"></div>
   </div>
-  <button class="lightbox-nav lightbox-next" id="lb-next" onclick="lbNavigate(1)">&#8250;</button>
+  <button type="button" class="lightbox-nav lightbox-next" id="lb-next" onclick="lbNavigate(1)">&#8250;</button>
   <div class="lightbox-counter" id="lb-counter"></div>
   <div class="lightbox-zoom-hint">滚轮缩放 · 拖拽移动 · ← → 切换 · ESC关闭</div>
 </div>
 
 <!-- Reel 浮动入口按钮 -->
-<button id="reel-open-btn" title="全屏刷视频">&#9654;</button>
+<button type="button" id="reel-open-btn" title="全屏刷视频" aria-label="全屏刷视频">&#9654;</button>
 
-<!-- Reel 全屏层 -->
-<div id="reel-overlay">
+<!-- Reel 全屏层（原生模态 dialog） -->
+<dialog id="reel-overlay" aria-label="Reel 全屏浏览">
   <div id="reel-container"></div>
-  <button id="reel-close-btn" title="关闭">&#10005;</button>
-  <button id="reel-mute-btn" title="静音切换">&#128263;</button>
-</div>
+  <button type="button" id="reel-close-btn" title="关闭" aria-label="关闭 Reel">&#10005;</button>
+  <button type="button" id="reel-mute-btn" title="静音切换" aria-label="切换静音">&#128263;</button>
+</dialog>
 
 <script src="/js/lazy-loader.js"></script>
 <script src="/js/lightbox.js"></script>

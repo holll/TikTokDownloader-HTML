@@ -8,36 +8,38 @@
 <link rel="stylesheet" href="/css/nav.css">
 </head>
 <body>
-<div class="nav-bar">
+<nav class="nav-bar" aria-label="主导航">
   <a href="/" class="nav-item">📁 总索引</a>
   <a href="/random" class="nav-item">🎲 随机推荐</a>
   <a href="/timeline" class="nav-item">📺 最新动态</a>
-</div>
-<div class="header" id="user-header">
-  <h1 id="user-nickname">加载中...</h1>
-  <div class="uid" id="user-uid"></div>
-  <div class="stats" id="user-stats"></div>
-  <a class="back-link" href="/">← 返回总索引</a>
-</div>
-<div class="container" id="posts-container"></div>
-<div id="sentinel" style="height:1px"></div>
+</nav>
+<main>
+  <div class="header" id="user-header">
+    <h1 id="user-nickname">加载中...</h1>
+    <div class="uid" id="user-uid"></div>
+    <div class="stats" id="user-stats"></div>
+    <a class="back-link" href="/">← 返回总索引</a>
+  </div>
+  <div class="container" id="posts-container"></div>
+  <div id="sentinel" style="height:1px"></div>
+</main>
 
 <!-- Lightbox -->
 <div class="lightbox" id="lightbox">
-  <button class="lightbox-close" onclick="closeLightbox()">&times;</button>
-  <button class="lightbox-nav lightbox-prev" id="lb-prev" onclick="lbNavigate(-1)">&#8249;</button>
+  <button type="button" class="lightbox-close" aria-label="关闭预览" onclick="closeLightbox()">&times;</button>
+  <button type="button" class="lightbox-nav lightbox-prev" id="lb-prev" aria-label="上一张" onclick="lbNavigate(-1)">&#8249;</button>
   <div class="lightbox-inner" id="lightbox-inner">
     <div id="lightbox-content"></div>
   </div>
-  <button class="lightbox-nav lightbox-next" id="lb-next" onclick="lbNavigate(1)">&#8250;</button>
+  <button type="button" class="lightbox-nav lightbox-next" id="lb-next" aria-label="下一张" onclick="lbNavigate(1)">&#8250;</button>
   <div class="lightbox-counter" id="lb-counter"></div>
   <div class="lightbox-zoom-hint">滚轮缩放 · 拖拽移动 · ← → 切换 · ESC关闭</div>
 </div>
 
 <div class="date-backdrop" id="date-backdrop" onclick="toggleDatePanel()"></div>
-<div class="order-trigger" id="order-trigger" onclick="toggleOrder()" title="切换排序">⏬</div>
-<div class="date-trigger" id="date-trigger" style="display:none" onclick="toggleDatePanel()" title="按月份跳转">📅</div>
-<div class="date-panel" id="date-panel"></div>
+<button type="button" class="order-trigger" id="order-trigger" onclick="toggleOrder()" title="切换排序" aria-label="切换排序">⏬</button>
+<button type="button" class="date-trigger" id="date-trigger" style="display:none" onclick="toggleDatePanel()" title="按月份跳转" aria-label="按月份跳转" aria-expanded="false" aria-controls="date-panel">📅</button>
+<div class="date-panel" id="date-panel" hidden inert></div>
 
 <script src="/js/lazy-loader.js"></script>
 <script src="/js/lightbox.js"></script>

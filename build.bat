@@ -31,7 +31,7 @@ if not exist %OUTDIR% mkdir %OUTDIR%
 
 REM Extract project name from go.mod (last segment of module path)
 for /f "tokens=2" %%i in ('findstr /r "^module" go.mod') do set APPNAME=%%~nxi
-if "%APPNAME%"=="" set APPNAME=m3u8-downloader
+if "%APPNAME%"=="" set APPNAME=TikTokDownloader-HTML
 echo Project: %APPNAME%
 
 REM Write version info
@@ -73,7 +73,7 @@ for %%T in (%TARGETS%) do (
 
         go build ^
             -o "!OUTFILE!" ^
-            -ldflags "-s -w -X main.Version=%VERSION% -X main.Commit=%COMMIT% -X main.BuildTime=%BUILDTIME%" ^
+            -ldflags "-s -w" ^
             .
 
         if errorlevel 1 (
@@ -81,15 +81,6 @@ for %%T in (%TARGETS%) do (
             echo Build failed: !GOOS!/!GOARCH!
             pause
             exit /b 1
-        )
-
-        REM UPX compression (if available)
-        where upx >nul 2>nul
-        if !errorlevel!==0 (
-            echo Compressing with UPX...
-            upx --best --lzma "!OUTFILE!"
-        ) else (
-            echo UPX not found, skipping compression
         )
     )
 )

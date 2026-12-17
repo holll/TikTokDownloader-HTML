@@ -1,26 +1,50 @@
 package sync
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"log"
+	"path/filepath"
+	gosync "sync"
 
 	"TikTokDownloader-HTML/internal/db"
 	"TikTokDownloader-HTML/internal/parser"
 	"TikTokDownloader-HTML/internal/scanner"
 )
 
+// ErrBusy is returned when another full scan is already running.
+var ErrBusy = errors.New("sync already in progress")
+
+// scanMu serialises full scans across startup, periodic and manual triggers.
+// TryLock is used so callers receive ErrBusy instead of queuing duplicate work.
+var scanMu gosync.Mutex
+
+// collectMediaFiles is a variable so tests can inject deterministic directory
+// read failures; production always uses the real parser.
+var collectMediaFiles = parser.CollectMediaFilesChecked
+
 // FullScan scans the Volume directory, parses all media files,
 // and writes everything into the SQLite database inside a single transaction.
+// Only one scan can run at a time; concurrent callers get ErrBusy.
 func FullScan(volumeDir string) error {
+	if !scanMu.TryLock() {
+		log.Println("[sync] 已有扫描正在进行，拒绝并发扫描")
+		return ErrBusy
+	}
+	defer scanMu.Unlock()
+
 	users, err := scanner.ScanUsers(volumeDir)
 	if err != nil {
+		log.Printf("[sync] 扫描用户目录失败，保留旧索引: %v", err)
 		return err
 	}
 
-	tx, err := db.DB.Begin()
+	tx, err := db.DB.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() // safe no-op after Commit
+	defer func() { _ = tx.Rollback() }() // safe no-op after Commit
 
 	if err := db.ClearAll(tx); err != nil {
 		return err
@@ -32,7 +56,13 @@ func FullScan(volumeDir string) error {
 			return err
 		}
 
-		files := parser.CollectMediaFiles(u.DirPath)
+		files, err := collectMediaFiles(filepath.Join(volumeDir, u.DirName))
+		if err != nil {
+			// Returning before Commit rolls back the transaction, so the
+			// previous index remains intact.
+			log.Printf("[sync] 读取用户目录失败，回滚并保留旧索引 uid=%s dir=%q: %v", u.UID, u.DirName, err)
+			return fmt.Errorf("read user directory %q: %w", u.DirName, err)
+		}
 		if len(files) == 0 {
 			continue
 		}

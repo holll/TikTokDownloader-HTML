@@ -1,6 +1,9 @@
 package handler
 
 import (
+	"errors"
+	"log"
+	"math"
 	"net/http"
 	"strconv"
 
@@ -13,19 +16,71 @@ import (
 // VolumeDir is the root directory containing user media folders.
 var VolumeDir string
 
+const (
+	errInternalServer = "internal server error"
+	errInvalidPage    = "invalid pagination"
+)
+
+func setPrivateNoStore(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
+}
+
+func writeDBError(c *gin.Context, err error) {
+	setPrivateNoStore(c)
+	if errors.Is(err, db.ErrInvalidPagination) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errInvalidPage})
+		return
+	}
+	log.Printf("[api] 数据库查询失败 %s %s: %v", c.Request.Method, c.Request.URL.Path, err)
+	c.JSON(http.StatusInternalServerError, gin.H{"error": errInternalServer})
+}
+
+// parseOffset validates a non-negative offset query parameter. Values that do
+// not parse, are negative or overflow are rejected.
+func parseOffset(raw string) (int, error) {
+	if raw == "" {
+		return 0, nil
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v < 0 || v > math.MaxInt32 {
+		return 0, db.ErrInvalidPagination
+	}
+	return int(v), nil
+}
+
+// parseLimit parses a limit query parameter, rejecting malformed/overflowing
+// input while preserving the historical clamping to [1, 100].
+func parseLimit(raw string, def int) (int, error) {
+	if raw == "" {
+		return def, nil
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v < 0 || v > math.MaxInt32 {
+		return 0, db.ErrInvalidPagination
+	}
+	if v == 0 {
+		// Historical behavior: limit=0 falls back to the default limit.
+		return def, nil
+	}
+	if v > 100 {
+		return 100, nil
+	}
+	return int(v), nil
+}
+
 // ── GET /api/users ───────────────────────────────────────────
 
 // ListUsers returns a summary of all users from the database.
 func ListUsers(c *gin.Context) {
-	summaries, err := db.ListUsers()
+	setPrivateNoStore(c)
+	summaries, err := db.ListUsersContext(c.Request.Context())
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		writeDBError(c, err)
 		return
 	}
 	if summaries == nil {
 		summaries = []models.UserSummary{}
 	}
-	c.Header("Cache-Control", "public, max-age=300")
 	c.JSON(http.StatusOK, summaries)
 }
 
@@ -33,27 +88,29 @@ func ListUsers(c *gin.Context) {
 
 // GetUserPosts returns paginated posts for a single user from the database.
 func GetUserPosts(c *gin.Context) {
+	setPrivateNoStore(c)
 	uid := c.Param("uid")
-	offset, _ := strconv.Atoi(c.DefaultQuery("offset", "0"))
-	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "20"))
-	orderAsc := c.DefaultQuery("order", "desc") == "asc"
-	if limit < 1 {
-		limit = 20
-	}
-	if limit > 100 {
-		limit = 100
-	}
-
-	nickname, posts, total, err := db.GetUserPosts(uid, offset, limit, orderAsc)
+	offset, err := parseOffset(c.DefaultQuery("offset", "0"))
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		writeDBError(c, err)
+		return
+	}
+	limit, err := parseLimit(c.DefaultQuery("limit", "20"), 20)
+	if err != nil {
+		writeDBError(c, err)
+		return
+	}
+	orderAsc := c.DefaultQuery("order", "desc") == "asc"
+
+	nickname, posts, total, err := db.GetUserPostsContext(c.Request.Context(), uid, offset, limit, orderAsc)
+	if err != nil {
+		writeDBError(c, err)
 		return
 	}
 	if posts == nil {
 		posts = []models.Post{}
 	}
 
-	c.Header("Cache-Control", "public, max-age=300")
 	c.JSON(http.StatusOK, models.UserDetail{
 		UID:      uid,
 		Nickname: nickname,
@@ -67,24 +124,22 @@ func GetUserPosts(c *gin.Context) {
 
 // GetRandomPosts returns a random selection of posts across all users.
 func GetRandomPosts(c *gin.Context) {
-	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "20"))
-	if limit < 1 {
-		limit = 20
-	}
-	if limit > 100 {
-		limit = 100
+	setPrivateNoStore(c)
+	limit, err := parseLimit(c.DefaultQuery("limit", "20"), 20)
+	if err != nil {
+		writeDBError(c, err)
+		return
 	}
 
-	posts, total, err := db.GetRandomPosts(limit)
+	posts, total, err := db.GetRandomPostsContext(c.Request.Context(), limit)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		writeDBError(c, err)
 		return
 	}
 	if posts == nil {
 		posts = []models.Post{}
 	}
 
-	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, models.FeedResponse{
 		Posts:   posts,
 		HasMore: len(posts) == limit, // always more until empty
@@ -96,18 +151,18 @@ func GetRandomPosts(c *gin.Context) {
 
 // GetDateIndex returns per-date post counts and cumulative offsets for a user.
 func GetDateIndex(c *gin.Context) {
+	setPrivateNoStore(c)
 	uid := c.Param("uid")
 	orderAsc := c.DefaultQuery("order", "desc") == "asc"
 
-	items, err := db.GetDateIndex(uid, orderAsc)
+	items, err := db.GetDateIndexContext(c.Request.Context(), uid, orderAsc)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		writeDBError(c, err)
 		return
 	}
 	if items == nil {
 		items = []models.DateIndexItem{}
 	}
-	c.Header("Cache-Control", "public, max-age=300")
 	c.JSON(http.StatusOK, items)
 }
 
@@ -115,25 +170,27 @@ func GetDateIndex(c *gin.Context) {
 
 // GetTimelinePosts returns video/mixed posts from all users ordered by time.
 func GetTimelinePosts(c *gin.Context) {
-	offset, _ := strconv.Atoi(c.DefaultQuery("offset", "0"))
-	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "20"))
-	if limit < 1 {
-		limit = 20
+	setPrivateNoStore(c)
+	offset, err := parseOffset(c.DefaultQuery("offset", "0"))
+	if err != nil {
+		writeDBError(c, err)
+		return
 	}
-	if limit > 100 {
-		limit = 100
+	limit, err := parseLimit(c.DefaultQuery("limit", "20"), 20)
+	if err != nil {
+		writeDBError(c, err)
+		return
 	}
 
-	posts, total, err := db.GetTimelinePosts(offset, limit)
+	posts, total, err := db.GetTimelinePostsContext(c.Request.Context(), offset, limit)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		writeDBError(c, err)
 		return
 	}
 	if posts == nil {
 		posts = []models.Post{}
 	}
 
-	c.Header("Cache-Control", "public, max-age=60")
 	c.JSON(http.StatusOK, models.FeedResponse{
 		Posts:   posts,
 		HasMore: offset+len(posts) < total,

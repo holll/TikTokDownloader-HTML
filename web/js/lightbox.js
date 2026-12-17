@@ -12,15 +12,58 @@
   let lbGroup = [], lbIndex = 0;
 
   /* ── Cached DOM references ──────────────────────────────────── */
-  let $lightbox, $content, $counter, $prev, $next, $inner;
+  let $lightbox, $content, $counter, $prev, $next, $inner, $close;
+
+  /* 将各页面里相同的 div.lightbox 一次性升级为原生 dialog */
+  function convertToNativeDialog() {
+    const el = document.getElementById("lightbox");
+    if (!el || el.tagName === "DIALOG") return el;
+    if (typeof HTMLDialogElement === "undefined" ||
+        typeof HTMLDialogElement.prototype.showModal !== "function") {
+      return el;
+    }
+    const dialog = document.createElement("dialog");
+    dialog.id = el.id || "lightbox";
+    dialog.className = el.className;
+    dialog.setAttribute("aria-label", el.getAttribute("aria-label") || "媒体预览");
+    while (el.firstChild) dialog.appendChild(el.firstChild);
+    if (el.parentNode) el.parentNode.replaceChild(dialog, el);
+    return dialog;
+  }
 
   function cacheDom() {
-    $lightbox = document.getElementById("lightbox");
+    $lightbox = convertToNativeDialog();
+    if (!$lightbox) return;
+    if ($lightbox.tagName === "DIALOG" && !$lightbox.hasAttribute("aria-label")) {
+      $lightbox.setAttribute("aria-label", "媒体预览");
+    }
     $content  = document.getElementById("lightbox-content");
     $counter  = document.getElementById("lb-counter");
     $prev     = document.getElementById("lb-prev");
     $next     = document.getElementById("lb-next");
     $inner    = document.getElementById("lightbox-inner");
+    $close    = $lightbox.querySelector(".lightbox-close");
+    if ($close && !$close.hasAttribute("aria-label")) {
+      $close.setAttribute("aria-label", "关闭预览");
+    }
+    if ($prev && !$prev.hasAttribute("aria-label")) {
+      $prev.setAttribute("aria-label", "上一张");
+    }
+    if ($next && !$next.hasAttribute("aria-label")) {
+      $next.setAttribute("aria-label", "下一张");
+    }
+  }
+
+  function usesNativeDialog() {
+    return !!$lightbox && $lightbox.tagName === "DIALOG" &&
+      typeof $lightbox.showModal === "function";
+  }
+
+  function isLightboxOpen() {
+    if (!$lightbox) return false;
+    return usesNativeDialog()
+      ? $lightbox.open
+      : $lightbox.classList.contains("active");
   }
 
   /* ── Transform ───────────────────────────────────────────────── */
@@ -37,43 +80,67 @@
     return lbGroup[lbIndex] && lbGroup[lbIndex].type === "image";
   }
 
-  /* ── Show item ───────────────────────────────────────────────── */
-  function lbShowImage(idx) {
-    const oldVideo = $content && $content.querySelector("video");
+  function releaseMedia() {
+    if (!$content) return;
+    const oldVideo = $content.querySelector("video");
     if (oldVideo) {
       oldVideo.pause();
       oldVideo.removeAttribute("src");
-      oldVideo.load();
+      try { oldVideo.load(); } catch (e) {}
     }
+    const oldImg = $content.querySelector("img");
+    if (oldImg) oldImg.removeAttribute("src");
+    $content.replaceChildren();
+  }
 
+  /* ── Show item ───────────────────────────────────────────────── */
+  function lbShowImage(idx) {
+    const item = lbGroup[idx];
+    if (!item || !$content) return;
+
+    releaseMedia();
     lbIndex = idx;
     lbScale = 1; lbX = 0; lbY = 0;
 
-    const item = lbGroup[idx];
-    if (!item) return;
-
     if (item.type === "video") {
-      $content.innerHTML =
-        '<video src="' + item.src + '" controls playsinline ' +
-        'webkit-playsinline style="max-width:90vw;max-height:90vh;"></video>';
+      const video = document.createElement("video");
+      video.controls = true;
+      video.playsInline = true;
+      video.setAttribute("playsinline", "");
+      video.setAttribute("webkit-playsinline", "");
+      video.setAttribute("preload", "metadata");
+      video.src = item.src || "";
+      video.style.maxWidth = "90vw";
+      video.style.maxHeight = "90vh";
+      $content.appendChild(video);
     } else {
-      $content.innerHTML =
-        '<img src="' + item.src + '" ' +
-        'style="max-width:90vw;max-height:90vh;object-fit:contain;' +
-        'transform-origin:center center;user-select:none;pointer-events:none;' +
-        'touch-action:none;">';
+      const img = document.createElement("img");
+      img.alt = "媒体图片 " + (idx + 1);
+      img.draggable = false;
+      img.src = item.src || "";
+      img.style.maxWidth = "90vw";
+      img.style.maxHeight = "90vh";
+      img.style.objectFit = "contain";
+      img.style.transformOrigin = "center center";
+      img.style.userSelect = "none";
+      img.style.pointerEvents = "none";
+      img.style.touchAction = "none";
+      $content.appendChild(img);
     }
 
-    $counter.textContent = lbGroup.length > 1
-      ? (idx + 1) + " / " + lbGroup.length
-      : "";
-
-    $prev.disabled = (idx === 0);
-    $next.disabled = (idx === lbGroup.length - 1);
-
-    const navStyle = lbGroup.length > 1 ? "flex" : "none";
-    $prev.style.display = navStyle;
-    $next.style.display = navStyle;
+    if ($counter) {
+      $counter.textContent = lbGroup.length > 1
+        ? (idx + 1) + " / " + lbGroup.length
+        : "";
+    }
+    if ($prev) {
+      $prev.disabled = (idx === 0);
+      $prev.style.display = lbGroup.length > 1 ? "flex" : "none";
+    }
+    if ($next) {
+      $next.disabled = (idx === lbGroup.length - 1);
+      $next.style.display = lbGroup.length > 1 ? "flex" : "none";
+    }
   }
 
   /* ── Navigation ──────────────────────────────────────────────── */
@@ -83,6 +150,21 @@
   }
 
   /* ── Open / Close ────────────────────────────────────────────── */
+  function cleanupLightbox() {
+    releaseMedia();
+    if ($inner) $inner.classList.remove("dragging");
+    if ($lightbox) $lightbox.classList.remove("active");
+    if ($lightbox && $lightbox.tagName !== "DIALOG") {
+      document.body.style.overflow = "";
+    }
+    lbScale = 1; lbX = 0; lbY = 0;
+    lbGroup = []; lbIndex = 0;
+    isDragging = false;
+    lastPinchDist = 0;
+    swipeStartX = 0;
+    swipeStartY = 0;
+  }
+
   window.lbOpen = function (el) {
     if (!el || !el.dataset.group) return;
     try {
@@ -93,23 +175,34 @@
     if (!lbGroup.length) return;
 
     cacheDom();
+    if (!$lightbox || !$content) return;
+    isDragging = false;
+    dragMoved = false;
 
-    $lightbox.classList.add("active");
-    document.body.style.overflow = "hidden";
+    if (usesNativeDialog()) {
+      if (!$lightbox.open) $lightbox.showModal();
+    } else {
+      $lightbox.classList.add("active");
+      if ($lightbox.tagName === "DIALOG") {
+        $lightbox.setAttribute("open", "");
+      } else {
+        document.body.style.overflow = "hidden";
+      }
+    }
     lbShowImage(parseInt(el.dataset.idx, 10) || 0);
   };
 
   function closeLightbox() {
-    const oldVideo = $content && $content.querySelector("video");
-    if (oldVideo) {
-      oldVideo.pause();
-      oldVideo.removeAttribute("src");
+    if (!$lightbox) return;
+    cleanupLightbox();
+    if ($lightbox.open) {
+      if (typeof $lightbox.close === "function") {
+        $lightbox.close();
+      } else {
+        $lightbox.removeAttribute("open");
+      }
     }
     $lightbox.classList.remove("active");
-    $content.innerHTML = "";
-    document.body.style.overflow = "";
-    lbScale = 1; lbX = 0; lbY = 0;
-    lbGroup = []; lbIndex = 0;
   }
 
   /* ── Event listeners ─────────────────────────────────────────── */
@@ -121,13 +214,20 @@
     if (e.target === this) closeLightbox();
   });
 
-  /* Keyboard */
+  /* Keyboard: Esc 由原生 modal dialog 处理 */
   document.addEventListener("keydown", function (e) {
-    if (!$lightbox.classList.contains("active")) return;
-    if (e.key === "Escape") closeLightbox();
-    else if (e.key === "ArrowLeft")  lbNavigate(-1);
-    else if (e.key === "ArrowRight") lbNavigate(1);
+    if (!isLightboxOpen()) return;
+    if (e.key === "Escape") {
+      if (!usesNativeDialog()) closeLightbox();
+    } else if (e.key === "ArrowLeft") {
+      lbNavigate(-1);
+    } else if (e.key === "ArrowRight") {
+      lbNavigate(1);
+    }
   });
+
+  /* 原生 dialog 的 Esc/关闭按钮都会触发 close，统一释放媒体资源 */
+  $lightbox.addEventListener("close", cleanupLightbox);
 
   /* Mouse wheel zoom */
   $lightbox.addEventListener("wheel", function (e) {

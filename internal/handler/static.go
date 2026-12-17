@@ -1,49 +1,147 @@
 package handler
 
 import (
+	"log"
 	"net/http"
-	"path/filepath"
+	"os"
+	"runtime"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 
 	"TikTokDownloader-HTML/internal/db"
+	"TikTokDownloader-HTML/internal/scanner"
 )
 
-// ServeMedia streams a media file from a user's directory.
-//
-// Security: validates the path to prevent directory traversal.
-func ServeMedia(c *gin.Context) {
-	uid := c.Param("uid")
-	file := c.Param("file")
+// mediaContentType restricts responses to media MIME types so a registered
+// filename with an active extension cannot execute as HTML/JS in the origin.
+func mediaContentType(filename string) string {
+	dot := strings.LastIndexByte(filename, '.')
+	if dot < 0 {
+		return "application/octet-stream"
+	}
+	switch strings.ToLower(filename[dot:]) {
+	case ".mp4":
+		return "video/mp4"
+	case ".mov":
+		return "video/quicktime"
+	case ".jpeg", ".jpg":
+		return "image/jpeg"
+	case ".png":
+		return "image/png"
+	case ".webp":
+		return "image/webp"
+	case ".gif":
+		return "image/gif"
+	default:
+		return "application/octet-stream"
+	}
+}
 
-	// Sanitise the file name
-	cleanFile := filepath.Clean(file)
-	// Check each path component for ".." instead of using substring match,
-	// so that legitimate filenames containing "..." are not rejected.
-	for _, part := range strings.Split(cleanFile, string(filepath.Separator)) {
-		if part == ".." {
-			c.AbortWithStatus(http.StatusForbidden)
-			return
+func isNumericUID(uid string) bool {
+	if uid == "" {
+		return false
+	}
+	for i := 0; i < len(uid); i++ {
+		if uid[i] < '0' || uid[i] > '9' {
+			return false
 		}
 	}
-	if filepath.IsAbs(cleanFile) {
-		c.AbortWithStatus(http.StatusForbidden)
+	return true
+}
+
+func isSingleFilename(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, 0) {
+		return false
+	}
+	if runtime.GOOS == "windows" && strings.ContainsRune(name, ':') {
+		return false
+	}
+	return true
+}
+
+// ServeMedia streams a media file that is registered in the database for the
+// requested numeric UID. It never falls back to directory globbing or the
+// legacy dir_path column: the database's dir_name is validated and opened
+// beneath VolumeDir with os.Root, keeping path resolution inside the root.
+func ServeMedia(c *gin.Context) {
+	c.Header("X-Content-Type-Options", "nosniff")
+	// Default all outcomes (including 404/500) to private, no-store so an
+	// intermediary cache cannot retain error responses. Successful media
+	// responses override this with private, no-cache below.
+	c.Header("Cache-Control", "private, no-store")
+	uid := c.Param("uid")
+	filename := c.Param("file")
+
+	// Reject malformed identifiers with a uniform 404 so callers cannot probe
+	// whether a user directory or file exists.
+	if !isNumericUID(uid) || !isSingleFilename(filename) {
+		c.AbortWithStatus(http.StatusNotFound)
 		return
 	}
 
-	// Look up dir_path from DB (fast), fallback to Glob if not found
-	dirPath, err := db.GetUserDirPath(uid)
-	if err != nil || dirPath == "" {
-		pattern := filepath.Join(VolumeDir, "UID"+uid+"_*_发布作品")
-		matches, globErr := filepath.Glob(pattern)
-		if globErr != nil || len(matches) == 0 {
-			c.AbortWithStatus(http.StatusNotFound)
-			return
-		}
-		dirPath = matches[0]
+	dirName, ok, err := db.GetMediaDirName(c.Request.Context(), uid, filename)
+	if err != nil {
+		log.Printf("[media] 查询媒体登记失败 uid=%s file=%q: %v", uid, filename, err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errInternalServer})
+		return
+	}
+	if !ok || !scanner.UserDirMatchesUID(uid, dirName) {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
 	}
 
-	c.Header("Cache-Control", "public, max-age=31536000, immutable")
-	c.File(filepath.Join(dirPath, cleanFile))
+	root, err := os.OpenRoot(VolumeDir)
+	if err != nil {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
+	defer root.Close()
+
+	dirInfo, err := root.Lstat(dirName)
+	if err != nil || dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
+	userRoot, err := root.OpenRoot(dirName)
+	if err != nil {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
+	defer userRoot.Close()
+
+	openedDirInfo, err := userRoot.Stat(".")
+	if err != nil || !openedDirInfo.IsDir() || !os.SameFile(dirInfo, openedDirInfo) {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
+
+	// Check metadata before opening so symlinks, FIFOs, sockets and devices are
+	// rejected rather than opened (opening a FIFO could block a handler).
+	info, err := userRoot.Lstat(filename)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
+
+	f, err := userRoot.Open(filename)
+	if err != nil {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || !os.SameFile(info, fi) {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
+
+	c.Header("Cache-Control", "private, no-cache")
+	c.Header("Content-Type", mediaContentType(filename))
+	// ServeContent supports Range and HEAD and handles conditional requests.
+	http.ServeContent(c.Writer, c.Request, filename, fi.ModTime(), f)
 }

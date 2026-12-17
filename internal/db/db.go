@@ -1,10 +1,14 @@
 package db
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
+	"path/filepath"
+	"runtime"
 	"strings"
 
 	_ "modernc.org/sqlite"
@@ -14,38 +18,94 @@ import (
 
 var DB *sql.DB
 
-// Init opens (or creates) the SQLite database at dbPath and runs migrations.
-func Init(dbPath string) error {
-	var err error
-	DB, err = sql.Open("sqlite", dbPath+"?_journal_mode=WAL&_busy_timeout=5000")
+// ErrInvalidPagination is returned when offset or limit is negative.
+var ErrInvalidPagination = errors.New("invalid pagination")
+
+// Open opens (or creates) the SQLite database at dbPath and runs migrations.
+// The caller owns the returned *sql.DB and must close it.
+func Open(dbPath string) (*sql.DB, error) {
+	dsn, err := sqliteURI(dbPath)
 	if err != nil {
-		return fmt.Errorf("open db: %w", err)
+		return nil, fmt.Errorf("build sqlite uri: %w", err)
 	}
 
-	DB.SetMaxOpenConns(10) // WAL mode supports concurrent reads
-	DB.SetMaxIdleConns(5)
-
-	if err := migrate(); err != nil {
-		return fmt.Errorf("migrate: %w", err)
+	d, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open db: %w", err)
 	}
+
+	d.SetMaxOpenConns(10) // WAL mode supports concurrent reads
+	d.SetMaxIdleConns(5)
+
+	if err := migrate(d); err != nil {
+		_ = d.Close()
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
+	return d, nil
+}
+
+// Init opens (or creates) the SQLite database at dbPath, runs migrations and
+// stores the handle in the package-level DB.
+func Init(dbPath string) error {
+	d, err := Open(dbPath)
+	if err != nil {
+		return err
+	}
+	if DB != nil {
+		_ = DB.Close()
+	}
+	DB = d
 	return nil
 }
 
 // Close shuts down the database connection.
 func Close() {
 	if DB != nil {
-		DB.Close()
+		_ = DB.Close()
+		DB = nil
 	}
+}
+
+// sqliteURI builds a modernc.org/sqlite "file:" URI for dbPath.
+//
+// Paths are converted to absolute, slash-separated form and percent-encoded so
+// that file names containing spaces, '#', '?', '%' or a Windows drive letter
+// are passed as a literal path. Pragmas are supplied through the driver's
+// supported "_pragma" query parameters and are applied to every new connection.
+func sqliteURI(dbPath string) (string, error) {
+	abs, err := filepath.Abs(dbPath)
+	if err != nil {
+		return "", err
+	}
+	p := filepath.ToSlash(abs)
+	// SQLite expects an absolute URI path. On Windows a volume path is
+	// "C:/...", so prefix the leading slash required by "file:///C:/...".
+	if runtime.GOOS == "windows" && !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	} else if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+
+	u := &url.URL{Scheme: "file", Path: p}
+	q := url.Values{}
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "journal_mode(WAL)")
+	q.Add("_pragma", "foreign_keys(1)")
+	// Serialise write transactions (including schema migration) with
+	// BEGIN IMMEDIATE so concurrent Open calls do not race on DDL.
+	q.Add("_txlock", "immediate")
+	u.RawQuery = q.Encode()
+	return u.String(), nil
 }
 
 // ── Migrations ────────────────────────────────────────────────
 
-func migrate() error {
+func migrate(d *sql.DB) error {
 	ddl := `
 	CREATE TABLE IF NOT EXISTS users (
 		uid      TEXT PRIMARY KEY,
 		nickname TEXT NOT NULL,
-		dir_name TEXT NOT NULL,
+		dir_name TEXT NOT NULL DEFAULT '',
 		dir_path TEXT NOT NULL
 	);
 
@@ -82,8 +142,163 @@ func migrate() error {
 		posts_count INTEGER
 	);
 	`
-	_, err := DB.Exec(ddl)
-	return err
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, ddl); err != nil {
+		return err
+	}
+
+	hasDirName, err := tableHasColumn(ctx, tx, "users", "dir_name")
+	if err != nil {
+		return err
+	}
+	if !hasDirName {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE users ADD COLUMN dir_name TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+		if err := backfillUserDirName(ctx, tx); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// tableHasColumn inspects PRAGMA table_info for the given table.
+func tableHasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, "PRAGMA table_info("+table+")")
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid     int
+			name    string
+			typ     string
+			notnull int
+			dflt    sql.NullString
+			pk      int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if strings.EqualFold(name, column) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+// dirBaseName returns the final component of a stored directory path using
+// both Unix and Windows separators, without requiring the path to exist.
+func dirBaseName(p string) string {
+	p = strings.TrimRight(p, `/\`)
+	if p == "" {
+		return ""
+	}
+	if i := strings.LastIndexAny(p, `/\`); i >= 0 {
+		p = p[i+1:]
+	}
+	return p
+}
+
+// backfillUserDirName populates the newly added dir_name column from legacy
+// dir_path values. Only basename values are copied; ServeMedia still validates
+// that dir_name matches the requested UID and the user-directory format.
+func backfillUserDirName(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, "SELECT uid, dir_path FROM users WHERE dir_name = ''")
+	if err != nil {
+		return err
+	}
+	type userPath struct {
+		uid     string
+		dirPath string
+	}
+	var pending []userPath
+	for rows.Next() {
+		var u userPath
+		if err := rows.Scan(&u.uid, &u.dirPath); err != nil {
+			rows.Close()
+			return err
+		}
+		pending = append(pending, u)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, u := range pending {
+		if _, err := tx.ExecContext(ctx, "UPDATE users SET dir_name = ? WHERE uid = ?", dirBaseName(u.dirPath), u.uid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ── Read-only snapshot helpers ────────────────────────────────
+
+// withReadTx runs fn inside a read-only transaction so that counts, pages and
+// media for one response are taken from the same database snapshot.
+func withReadTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	tx, err := DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func validatePagination(offset, limit int) error {
+	if offset < 0 || limit < 0 {
+		return fmt.Errorf("%w: offset=%d limit=%d", ErrInvalidPagination, offset, limit)
+	}
+	return nil
+}
+
+func mediaURL(uid, filename string) string {
+	return "/media/" + url.PathEscape(uid) + "/" + url.PathEscape(filename)
+}
+
+// fetchMedia loads media for all postIDs in a single batched query, ordered by
+// post_id then part and row id so repeated pages are deterministic. The add
+// callback receives every row; it must not assume the post exists in a page.
+func fetchMedia(ctx context.Context, tx *sql.Tx, postIDs []int64, add func(postID int64, m models.Media)) error {
+	if len(postIDs) == 0 {
+		return nil
+	}
+	placeholders := make([]string, len(postIDs))
+	args := make([]interface{}, len(postIDs))
+	for i, id := range postIDs {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	query := "SELECT post_id, type, filename, part FROM media WHERE post_id IN (" +
+		strings.Join(placeholders, ",") + ") ORDER BY post_id, part, id"
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var postID int64
+		var m models.Media
+		if err := rows.Scan(&postID, &m.Type, &m.Filename, &m.Part); err != nil {
+			return err
+		}
+		add(postID, m)
+	}
+	return rows.Err()
 }
 
 // ── Query helpers ─────────────────────────────────────────────
@@ -91,7 +306,12 @@ func migrate() error {
 // ListUsers returns all users with post counts and first thumbnails.
 // Uses a single joined subquery with ROW_NUMBER() to avoid N+1 per-user lookups.
 func ListUsers() ([]models.UserSummary, error) {
-	query := `
+	return ListUsersContext(context.Background())
+}
+
+// ListUsersContext is the context-aware variant of ListUsers.
+func ListUsersContext(ctx context.Context) ([]models.UserSummary, error) {
+	const query = `
 	SELECT
 		u.uid,
 		u.nickname,
@@ -104,7 +324,8 @@ func ListUsers() ([]models.UserSummary, error) {
 		FROM (
 			SELECT p2.uid, m.filename,
 				ROW_NUMBER() OVER (
-					PARTITION BY p2.uid ORDER BY p2.create_time DESC
+					PARTITION BY p2.uid
+					ORDER BY p2.create_time DESC, p2.id DESC, m.part ASC, m.id ASC
 				) AS rn
 			FROM posts p2
 			JOIN media m ON m.post_id = p2.id
@@ -113,41 +334,41 @@ func ListUsers() ([]models.UserSummary, error) {
 		WHERE rn = 1
 	) t ON t.uid = u.uid
 	GROUP BY u.uid
-	ORDER BY u.nickname
+	ORDER BY u.nickname, u.uid
 	`
-	rows, err := DB.Query(query)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
 	var out []models.UserSummary
-	for rows.Next() {
-		var s models.UserSummary
-		var thumb sql.NullString
-		if err := rows.Scan(&s.UID, &s.Nickname, &s.PostCount, &thumb); err != nil {
-			return nil, err
+	err := withReadTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, query)
+		if err != nil {
+			return err
 		}
-		if thumb.Valid && thumb.String != "" {
-			s.FirstThumb = "/media/" + s.UID + "/" + url.PathEscape(thumb.String)
+		defer rows.Close()
+		for rows.Next() {
+			var s models.UserSummary
+			var thumb sql.NullString
+			if err := rows.Scan(&s.UID, &s.Nickname, &s.PostCount, &thumb); err != nil {
+				return err
+			}
+			if thumb.Valid && thumb.String != "" {
+				s.FirstThumb = mediaURL(s.UID, thumb.String)
+			}
+			out = append(out, s)
 		}
-		out = append(out, s)
-	}
-	return out, rows.Err()
+		return rows.Err()
+	})
+	return out, err
 }
 
 // GetUserPosts returns a paginated slice of posts for the given uid.
 // orderAsc=false (default): newest first; orderAsc=true: oldest first.
 func GetUserPosts(uid string, offset, limit int, orderAsc bool) (nickname string, posts []models.Post, total int, err error) {
-	// Total count
-	if err = DB.QueryRow("SELECT COUNT(*) FROM posts WHERE uid = ?", uid).Scan(&total); err != nil {
-		return
-	}
+	return GetUserPostsContext(context.Background(), uid, offset, limit, orderAsc)
+}
 
-	// Fetch nickname (fallback to uid)
-	_ = DB.QueryRow("SELECT nickname FROM users WHERE uid = ?", uid).Scan(&nickname)
-	if nickname == "" {
-		nickname = uid
+// GetUserPostsContext is the context-aware variant of GetUserPosts.
+func GetUserPostsContext(ctx context.Context, uid string, offset, limit int, orderAsc bool) (nickname string, posts []models.Post, total int, err error) {
+	if err := validatePagination(offset, limit); err != nil {
+		return "", nil, 0, err
 	}
 
 	orderDir := "DESC"
@@ -155,84 +376,78 @@ func GetUserPosts(uid string, offset, limit int, orderAsc bool) (nickname string
 		orderDir = "ASC"
 	}
 
-	// Post rows
-	rows, err := DB.Query(`
-		SELECT id, aweme_id, create_time, create_time_display,
-		       desc, media_type, media_type_cn
-		FROM posts
-		WHERE uid = ?
-		ORDER BY create_time `+orderDir+`
-		LIMIT ? OFFSET ?
-	`, uid, limit, offset)
-	if err != nil {
-		return
-	}
-	defer rows.Close()
-
-	var postIDs []int64
-	postMap := make(map[int64]*models.Post)
-
-	for rows.Next() {
-		var p models.Post
-		var postID int64
-		if err = rows.Scan(&postID, &p.AwemeID, &p.CreateTime,
-			&p.CreateTimeDisplay, &p.Desc, &p.MediaType, &p.MediaTypeCN); err != nil {
-			return
+	err = withReadTx(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM posts WHERE uid = ?", uid).Scan(&total); err != nil {
+			return err
 		}
-		p.Media = make([]models.Media, 0)
-		postIDs = append(postIDs, postID)
-		postMap[postID] = &p
-	}
-	if err = rows.Err(); err != nil {
-		return
-	}
 
-	if len(postIDs) == 0 {
-		return
-	}
-
-	// Bulk-fetch media
-	posts = fillMedia(uid, postIDs, postMap)
-	return
-}
-
-// fillMedia bulk-fetches media rows and fills them into postMap, returning the ordered slice.
-func fillMedia(uid string, postIDs []int64, postMap map[int64]*models.Post) []models.Post {
-	inPlaceholders := make([]string, len(postIDs))
-	inArgs := make([]interface{}, len(postIDs))
-	for i, id := range postIDs {
-		inPlaceholders[i] = "?"
-		inArgs[i] = id
-	}
-
-	mediaQuery := "SELECT post_id, type, filename, part FROM media WHERE post_id IN (" +
-		strings.Join(inPlaceholders, ",") + ") ORDER BY post_id, part"
-
-	mRows, err := DB.Query(mediaQuery, inArgs...)
-	if err != nil {
-		return nil
-	}
-	defer mRows.Close()
-
-	for mRows.Next() {
-		var postID int64
-		var m models.Media
-		if err = mRows.Scan(&postID, &m.Type, &m.Filename, &m.Part); err != nil {
-			continue
+		// Fetch nickname (fallback to uid).
+		var nick sql.NullString
+		if err := tx.QueryRowContext(ctx, "SELECT nickname FROM users WHERE uid = ?", uid).Scan(&nick); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
 		}
-		m.URL = "/media/" + uid + "/" + url.PathEscape(m.Filename)
-		if p, ok := postMap[postID]; ok {
+		nickname = nick.String
+		if nickname == "" {
+			nickname = uid
+		}
+
+		rows, err := tx.QueryContext(ctx, `
+			SELECT id, aweme_id, create_time, create_time_display,
+			       desc, media_type, media_type_cn
+			FROM posts
+			WHERE uid = ?
+			ORDER BY create_time `+orderDir+`, id `+orderDir+`
+			LIMIT ? OFFSET ?
+		`, uid, limit, offset)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+
+		var postIDs []int64
+		postMap := make(map[int64]*models.Post)
+		for rows.Next() {
+			var p models.Post
+			var postID int64
+			if err := rows.Scan(&postID, &p.AwemeID, &p.CreateTime,
+				&p.CreateTimeDisplay, &p.Desc, &p.MediaType, &p.MediaTypeCN); err != nil {
+				return err
+			}
+			p.Media = make([]models.Media, 0)
+			postIDs = append(postIDs, postID)
+			postMap[postID] = &p
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+
+		if len(postIDs) == 0 {
+			return nil
+		}
+
+		if err := fetchMedia(ctx, tx, postIDs, func(postID int64, m models.Media) {
+			p, ok := postMap[postID]
+			if !ok {
+				return
+			}
+			m.URL = mediaURL(uid, m.Filename)
 			p.Media = append(p.Media, m)
+		}); err != nil {
+			return err
 		}
-	}
 
-	var posts []models.Post
-	for _, pid := range postIDs {
-		p := postMap[pid]
-		p.MediaCount = len(p.Media)
-		posts = append(posts, *p)
+		posts = make([]models.Post, 0, len(postIDs))
+		for _, pid := range postIDs {
+			p := postMap[pid]
+			p.MediaCount = len(p.Media)
+			posts = append(posts, *p)
+		}
+		return nil
+	})
+	if err != nil {
+		return "", nil, 0, err
 	}
-	return posts
+	return nickname, posts, total, nil
 }
 
 // ── Cross-user query helpers ──────────────────────────────────
@@ -251,14 +466,14 @@ type postMeta struct {
 }
 
 // fetchPostsCore scans post rows (including uid + nickname) into postMeta structs.
-func fetchPostsCore(query string, args ...interface{}) ([]postMeta, error) {
+func fetchPostsCore(ctx context.Context, tx *sql.Tx, query string, args ...interface{}) ([]postMeta, error) {
 	var metas []postMeta
 	// Ensure exactly the right column count for scan
 	scanQuery := `SELECT p.id, p.uid, u.nickname, p.aweme_id, p.create_time,
 		p.create_time_display, p.desc, p.media_type, p.media_type_cn
 		` + query
 
-	rows, err := DB.Query(scanQuery, args...)
+	rows, err := tx.QueryContext(ctx, scanQuery, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -267,7 +482,7 @@ func fetchPostsCore(query string, args ...interface{}) ([]postMeta, error) {
 	for rows.Next() {
 		var pm postMeta
 		var nickname sql.NullString
-		if err = rows.Scan(&pm.PostID, &pm.UID, &nickname,
+		if err := rows.Scan(&pm.PostID, &pm.UID, &nickname,
 			&pm.AwemeID, &pm.CreateTime, &pm.CreateTimeDisplay,
 			&pm.Desc, &pm.MediaType, &pm.MediaTypeCN); err != nil {
 			return nil, err
@@ -281,21 +496,17 @@ func fetchPostsCore(query string, args ...interface{}) ([]postMeta, error) {
 	return metas, rows.Err()
 }
 
-// metasToPosts converts postMeta slice to Post slice, grouping by uid for media fetch.
-// Preserves the original order of metas in the output.
-func metasToPosts(metas []postMeta) []models.Post {
+// metasToPosts converts postMeta slice to Post slice with a single batched
+// media query, preserving the original order of metas in the output.
+func metasToPosts(ctx context.Context, tx *sql.Tx, metas []postMeta) ([]models.Post, error) {
 	if len(metas) == 0 {
-		return nil
+		return nil, nil
 	}
 
-	// Group post IDs by uid for per-user media fetching
-	uidPostIDs := make(map[string][]int64)
-	uidPostMap := make(map[string]map[int64]*models.Post)
-
+	posts := make([]*models.Post, 0, len(metas))
+	postMap := make(map[int64]*models.Post, len(metas))
+	postIDs := make([]int64, 0, len(metas))
 	for _, pm := range metas {
-		if uidPostMap[pm.UID] == nil {
-			uidPostMap[pm.UID] = make(map[int64]*models.Post)
-		}
 		p := &models.Post{
 			AwemeID:           pm.AwemeID,
 			CreateTime:        pm.CreateTime,
@@ -307,68 +518,96 @@ func metasToPosts(metas []postMeta) []models.Post {
 			Nickname:          pm.Nickname,
 			Media:             make([]models.Media, 0),
 		}
-		uidPostIDs[pm.UID] = append(uidPostIDs[pm.UID], pm.PostID)
-		uidPostMap[pm.UID][pm.PostID] = p
+		posts = append(posts, p)
+		postMap[pm.PostID] = p
+		postIDs = append(postIDs, pm.PostID)
 	}
 
-	// Fetch media per uid (populates posts in uidPostMap)
-	fetched := make(map[string]bool)
-	for _, pm := range metas {
-		if fetched[pm.UID] {
-			continue
+	if err := fetchMedia(ctx, tx, postIDs, func(postID int64, m models.Media) {
+		p, ok := postMap[postID]
+		if !ok {
+			return
 		}
-		fillMedia(pm.UID, uidPostIDs[pm.UID], uidPostMap[pm.UID])
-		fetched[pm.UID] = true
+		m.URL = mediaURL(p.UID, m.Filename)
+		p.Media = append(p.Media, m)
+	}); err != nil {
+		return nil, err
 	}
 
-	// Reassemble in original metas order
-	posts := make([]models.Post, 0, len(metas))
-	for _, pm := range metas {
-		p := uidPostMap[pm.UID][pm.PostID]
+	out := make([]models.Post, 0, len(posts))
+	for _, p := range posts {
 		p.MediaCount = len(p.Media)
-		posts = append(posts, *p)
+		out = append(out, *p)
 	}
-	return posts
+	return out, nil
 }
 
 // GetTimelinePosts returns all posts from all users, ordered by create_time DESC.
 func GetTimelinePosts(offset, limit int) ([]models.Post, int, error) {
-	var total int
-	if err := DB.QueryRow("SELECT COUNT(*) FROM posts").Scan(&total); err != nil {
+	return GetTimelinePostsContext(context.Background(), offset, limit)
+}
+
+// GetTimelinePostsContext is the context-aware variant of GetTimelinePosts.
+func GetTimelinePostsContext(ctx context.Context, offset, limit int) ([]models.Post, int, error) {
+	if err := validatePagination(offset, limit); err != nil {
 		return nil, 0, err
 	}
 
-	query := `FROM posts p
-		JOIN users u ON u.uid = p.uid
-		ORDER BY p.create_time DESC
-		LIMIT ? OFFSET ?`
-
-	metas, err := fetchPostsCore(query, limit, offset)
+	var total int
+	var posts []models.Post
+	err := withReadTx(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM posts").Scan(&total); err != nil {
+			return err
+		}
+		query := `FROM posts p
+			JOIN users u ON u.uid = p.uid
+			ORDER BY p.create_time DESC, p.id DESC
+			LIMIT ? OFFSET ?`
+		metas, err := fetchPostsCore(ctx, tx, query, limit, offset)
+		if err != nil {
+			return err
+		}
+		posts, err = metasToPosts(ctx, tx, metas)
+		return err
+	})
 	if err != nil {
 		return nil, 0, err
 	}
-
-	return metasToPosts(metas), total, nil
+	return posts, total, nil
 }
 
 // GetRandomPosts returns a random selection of posts from all users.
 func GetRandomPosts(limit int) ([]models.Post, int, error) {
-	var total int
-	if err := DB.QueryRow("SELECT COUNT(*) FROM posts").Scan(&total); err != nil {
+	return GetRandomPostsContext(context.Background(), limit)
+}
+
+// GetRandomPostsContext is the context-aware variant of GetRandomPosts.
+func GetRandomPostsContext(ctx context.Context, limit int) ([]models.Post, int, error) {
+	if err := validatePagination(0, limit); err != nil {
 		return nil, 0, err
 	}
 
-	query := `FROM posts p
-		JOIN users u ON u.uid = p.uid
-		ORDER BY RANDOM()
-		LIMIT ?`
-
-	metas, err := fetchPostsCore(query, limit)
+	var total int
+	var posts []models.Post
+	err := withReadTx(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM posts").Scan(&total); err != nil {
+			return err
+		}
+		query := `FROM posts p
+			JOIN users u ON u.uid = p.uid
+			ORDER BY RANDOM()
+			LIMIT ?`
+		metas, err := fetchPostsCore(ctx, tx, query, limit)
+		if err != nil {
+			return err
+		}
+		posts, err = metasToPosts(ctx, tx, metas)
+		return err
+	})
 	if err != nil {
 		return nil, 0, err
 	}
-
-	return metasToPosts(metas), total, nil
+	return posts, total, nil
 }
 
 // ── Write helpers (used by sync) ──────────────────────────────
@@ -427,6 +666,11 @@ func LogSync(tx *sql.Tx, usersCount, postsCount int) error {
 // GetDateIndex returns per-date post counts and cumulative offsets for a user.
 // orderAsc=false (default): newest-first offset; orderAsc=true: oldest-first offset.
 func GetDateIndex(uid string, orderAsc bool) ([]models.DateIndexItem, error) {
+	return GetDateIndexContext(context.Background(), uid, orderAsc)
+}
+
+// GetDateIndexContext is the context-aware variant of GetDateIndex.
+func GetDateIndexContext(ctx context.Context, uid string, orderAsc bool) ([]models.DateIndexItem, error) {
 	orderDir := "DESC"
 	if orderAsc {
 		orderDir = "ASC"
@@ -446,22 +690,27 @@ func GetDateIndex(uid string, orderAsc bool) ([]models.DateIndexItem, error) {
 	  GROUP BY date
 	) d
 	ORDER BY d.date ` + orderDir
-	rows, err := DB.Query(query, uid)
+	var items []models.DateIndexItem
+	err := withReadTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, query, uid)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var item models.DateIndexItem
+			if err := rows.Scan(&item.Date, &item.Count, &item.Offset); err != nil {
+				return err
+			}
+			item.Label = item.Date
+			items = append(items, item)
+		}
+		return rows.Err()
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	var items []models.DateIndexItem
-	for rows.Next() {
-		var item models.DateIndexItem
-		if err := rows.Scan(&item.Date, &item.Count, &item.Offset); err != nil {
-			return nil, err
-		}
-		item.Label = item.Date
-		items = append(items, item)
-	}
-	return items, rows.Err()
+	return items, nil
 }
 
 // IsEmpty returns true if the users table has no rows.
@@ -472,10 +721,32 @@ func IsEmpty() (bool, error) {
 }
 
 // GetUserDirPath returns the stored dir_path for a given uid.
+// It is kept for compatibility; media serving must use dir_name via GetMediaDirName.
 func GetUserDirPath(uid string) (string, error) {
 	var dirPath string
 	err := DB.QueryRow("SELECT dir_path FROM users WHERE uid = ?", uid).Scan(&dirPath)
 	return dirPath, err
+}
+
+// GetMediaDirName returns the registered user directory name (dir_name) for a
+// media file that belongs to uid. It returns ok=false when the file is not
+// registered for that uid. The stored legacy dir_path is deliberately unused.
+func GetMediaDirName(ctx context.Context, uid, filename string) (dirName string, ok bool, err error) {
+	query := `
+	SELECT u.dir_name
+	FROM media m
+	JOIN posts p ON p.id = m.post_id
+	JOIN users u ON u.uid = p.uid
+	WHERE p.uid = ? AND u.uid = ? AND m.filename = ?
+	LIMIT 1`
+	err = DB.QueryRowContext(ctx, query, uid, uid, filename).Scan(&dirName)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return dirName, true, nil
 }
 
 // Log helpers (print-friendly)

@@ -4,11 +4,20 @@
 (function () {
   'use strict';
 
+  var REEL_LIMIT = 10;
+  var MAX_SLIDES = 24;
+
   // ── 状态 ──────────────────────────────────────────────────────
   var reelPosts = [];
   var reelLoading = false;
+  var reelExhausted = false;
+  var reelErrored = false;
   var reelMuted = true;
   var reelObserver = null;
+  var reelGeneration = 0;
+  var reelAbort = null;
+  var activeSlide = null;
+  var statusEl = null;
 
   // ── DOM 引用（页面加载后缓存） ──────────────────────────────────
   var overlay, container, closeBtn, muteBtn;
@@ -23,70 +32,178 @@
   // ── 入口：打开 Reel ───────────────────────────────────────────
   function openReel() {
     if (!overlay) initDOMRefs();
+    if (!overlay || overlay.open) return;
 
-    overlay.classList.add('active');
-    closeBtn.classList.add('reel-visible');
-    muteBtn.classList.add('reel-visible');
-    document.body.style.overflow = 'hidden';
+    // 每次打开都是全新会话：清掉旧 observer/媒体/DOM，并让旧请求失效
+    cleanupReel();
+    pausePageVideos();
+
+    try {
+      overlay.showModal();
+    } catch (err) {
+      console.error('[reel] open error:', err);
+      return;
+    }
 
     updateMuteBtn();
-
-    if (reelPosts.length === 0) {
-      // 首次打开：加载第一批并渲染
-      var placeholder = document.createElement('div');
-      placeholder.className = 'reel-loading-slide';
-      placeholder.textContent = '加载中...';
-      container.appendChild(placeholder);
-
-      fetchMore().then(function (posts) {
-        container.removeChild(placeholder);
-        if (posts.length === 0) {
-          var empty = document.createElement('div');
-          empty.className = 'reel-loading-slide';
-          empty.textContent = '暂无内容';
-          container.appendChild(empty);
-          return;
-        }
-        renderSlides(posts);
-      });
-    } else {
-      // 已有数据，直接回到第一条
-      container.scrollTop = 0;
-      playVisibleVideo();
-    }
+    if (container) container.scrollTop = 0;
+    loadMore(true);
   }
 
   // ── 关闭 Reel ─────────────────────────────────────────────────
   function closeReel() {
-    overlay.classList.remove('active');
-    closeBtn.classList.remove('reel-visible');
-    muteBtn.classList.remove('reel-visible');
-    document.body.style.overflow = '';
+    if (!overlay) return;
+    if (overlay.open) overlay.close();
+    else cleanupReel();
+  }
 
-    // 暂停所有视频
-    var videos = container.querySelectorAll('video');
-    for (var i = 0; i < videos.length; i++) {
-      videos[i].pause();
+  // 关闭/重开时释放全部资源，并让在途请求老化
+  function cleanupReel() {
+    reelGeneration++;
+    if (reelAbort) {
+      try { reelAbort.abort(); } catch (err) {}
+      reelAbort = null;
     }
+    reelLoading = false;
+    reelExhausted = false;
+    reelErrored = false;
+    reelPosts = [];
+    activeSlide = null;
+
+    if (reelObserver) {
+      reelObserver.disconnect();
+      reelObserver = null;
+    }
+
+    if (container) {
+      var slides = container.querySelectorAll('.reel-slide');
+      for (var i = 0; i < slides.length; i++) releaseSlideMedia(slides[i]);
+      if (typeof container.replaceChildren === 'function') {
+        container.replaceChildren();
+      } else {
+        container.textContent = '';
+      }
+      container.scrollTop = 0;
+    }
+    statusEl = null;
+
+    if (overlay) overlay.classList.remove('active');
+    if (closeBtn) closeBtn.classList.remove('reel-visible');
+    if (muteBtn) muteBtn.classList.remove('reel-visible');
+  }
+
+  // ── 状态占位（加载 / 空 / 可重试错误） ─────────────────────────
+  function removeStatus() {
+    if (statusEl && statusEl.parentNode) {
+      statusEl.parentNode.removeChild(statusEl);
+    }
+    statusEl = null;
+  }
+
+  function showStatus(message, opts) {
+    removeStatus();
+    if (!container) return;
+
+    var el = document.createElement('div');
+    el.className = 'reel-loading-slide reel-status';
+
+    var text = document.createElement('div');
+    text.className = 'reel-status-text';
+    text.textContent = message;
+    el.appendChild(text);
+
+    if (opts && opts.error) {
+      el.classList.add('reel-status-error');
+      el.setAttribute('role', 'alert');
+    } else {
+      el.setAttribute('role', 'status');
+    }
+
+    if (opts && opts.retry) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'reel-retry-btn';
+      btn.textContent = '重试';
+      btn.addEventListener('click', function () { loadMore(true); });
+      el.appendChild(btn);
+    }
+
+    container.appendChild(el);
+    statusEl = el;
+  }
+
+  // ── 加载更多（带代际/abort/错误重试/终止判断） ──────────────────
+  function loadMore(force) {
+    if (reelLoading || reelExhausted) return Promise.resolve();
+    if (reelErrored && !force) return Promise.resolve();
+
+    reelErrored = false;
+    showStatus('加载中...', null);
+
+    return fetchMore().then(function (result) {
+      if (!result || result.stale || result.aborted) return;
+      removeStatus();
+
+      if (result.error) {
+        reelErrored = true;
+        showStatus(
+          '加载失败：' + ((result.error && result.error.message) || '网络错误'),
+          { error: true, retry: true }
+        );
+        return;
+      }
+
+      if (result.posts.length) renderSlides(result.posts);
+      if (reelPosts.length === 0) {
+        showStatus('暂无内容', null);
+        return;
+      }
+      updateMediaWindow();
+    });
   }
 
   // ── 从 API 拉取随机数据 ────────────────────────────────────────
   function fetchMore() {
-    if (reelLoading) return Promise.resolve([]);
+    if (reelLoading || reelExhausted) {
+      return Promise.resolve({ posts: [], stale: true });
+    }
+
+    var generation = reelGeneration;
+    var controller = new AbortController();
+    reelAbort = controller;
     reelLoading = true;
 
-    return fetchJSON('/api/random?limit=10')
+    return fetchJSON('/api/random?limit=' + REEL_LIMIT, { signal: controller.signal })
       .then(function (data) {
-        var posts = data.posts || [];
+        if (generation !== reelGeneration) {
+          return { posts: [], stale: true };
+        }
+        var posts = (data && Array.isArray(data.posts)) ? data.posts : [];
+        var total = (data && typeof data.total === 'number') ? data.total : null;
         reelPosts = reelPosts.concat(posts);
-        return posts;
+
+        // 短批、空批或总量已不超过单批上限：不再发起新请求
+        if (posts.length < REEL_LIMIT ||
+            (total !== null && total <= REEL_LIMIT)) {
+          reelExhausted = true;
+        }
+        return { posts: posts };
       })
       .catch(function (err) {
+        if (err && err.name === 'AbortError') {
+          return { posts: [], aborted: true };
+        }
+        if (generation !== reelGeneration) {
+          return { posts: [], stale: true };
+        }
         console.error('[reel] fetch error:', err);
-        return [];
+        return { posts: [], error: err };
       })
       .finally(function () {
-        reelLoading = false;
+        if (generation === reelGeneration) {
+          reelLoading = false;
+          if (reelAbort === controller) reelAbort = null;
+        }
       });
   }
 
@@ -100,6 +217,42 @@
       reelObserver.observe(slide);
     });
     container.appendChild(frag);
+    trimSlides();
+  }
+
+  // 显式 DOM 上限：移除离当前 slide 较远（靠前）的 slide
+  function trimSlides() {
+    if (!container) return;
+    var slides = container.querySelectorAll('.reel-slide');
+    if (slides.length <= MAX_SLIDES) return;
+
+    var slideHeight = container.clientHeight || window.innerHeight || 1;
+    var activeIdx = activeSlide
+      ? Array.prototype.indexOf.call(slides, activeSlide)
+      : Math.round(container.scrollTop / slideHeight);
+    if (activeIdx < 0) activeIdx = 0;
+
+    var fromStart = Math.min(slides.length - MAX_SLIDES, activeIdx);
+    for (var i = 0; i < fromStart; i++) removeSlide(slides[i]);
+
+    slides = container.querySelectorAll('.reel-slide');
+    var excess = slides.length - MAX_SLIDES;
+    for (var j = slides.length - 1; j >= 0 && excess > 0; j--) {
+      if (slides[j] === activeSlide) continue;
+      removeSlide(slides[j]);
+      excess--;
+    }
+
+    if (fromStart > 0) {
+      container.scrollTop = Math.max(0, container.scrollTop - fromStart * slideHeight);
+    }
+  }
+
+  function removeSlide(slide) {
+    releaseSlideMedia(slide);
+    if (reelObserver) reelObserver.unobserve(slide);
+    if (slide.parentNode) slide.parentNode.removeChild(slide);
+    if (activeSlide === slide) activeSlide = null;
   }
 
   // ── 构建单个 slide ────────────────────────────────────────────
@@ -136,10 +289,9 @@
     return slide;
   }
 
-  // 视频 slide
+  // 视频 slide（src 延迟到邻近时才分配）
   function buildVideoSlide(slide, post) {
     var media = post.media || [];
-    // 取第一个 video 资源
     var videoMedia = null;
     for (var i = 0; i < media.length; i++) {
       if (media[i].type === 'video') { videoMedia = media[i]; break; }
@@ -148,7 +300,7 @@
 
     var video = document.createElement('video');
     video.className = 'reel-video';
-    video.src = videoMedia.url || '';
+    video.dataset.src = videoMedia.url || '';
     video.muted = reelMuted;
     video.playsInline = true;
     video.setAttribute('playsinline', '');
@@ -160,7 +312,7 @@
     slide.dataset.type = 'video';
   }
 
-  // 图集 slide
+  // 图集 slide（src 延迟到邻近时才分配）
   function buildImageSlide(slide, post) {
     var media = post.media || [];
     var imgMedia = media.filter(function (m) { return m.type === 'image'; });
@@ -174,7 +326,7 @@
       item.className = 'reel-img-item';
 
       var img = document.createElement('img');
-      img.src = m.url || '';
+      img.dataset.src = m.url || '';
       img.alt = '';
 
       item.appendChild(img);
@@ -215,44 +367,103 @@
     }, { passive: true });
   }
 
+  // ── 媒体按邻近窗口分配/释放 src ────────────────────────────────
+  function assignSlideMedia(slide) {
+    if (!slide) return;
+
+    var video = slide.querySelector('video.reel-video');
+    if (video) {
+      var videoSrc = video.getAttribute('data-src');
+      if (videoSrc && video.getAttribute('src') !== videoSrc) {
+        video.muted = reelMuted;
+        video.setAttribute('src', videoSrc);
+      }
+      return;
+    }
+
+    var imgs = slide.querySelectorAll('img[data-src]');
+    for (var i = 0; i < imgs.length; i++) {
+      var imgSrc = imgs[i].getAttribute('data-src');
+      if (imgSrc && imgs[i].getAttribute('src') !== imgSrc) {
+        imgs[i].setAttribute('src', imgSrc);
+      }
+    }
+  }
+
+  function releaseSlideMedia(slide) {
+    if (!slide) return;
+
+    var videos = slide.querySelectorAll('video');
+    for (var i = 0; i < videos.length; i++) {
+      if (!videos[i].paused) videos[i].pause();
+      if (videos[i].hasAttribute('src')) {
+        videos[i].removeAttribute('src');
+        videos[i].load();
+      }
+    }
+
+    var imgs = slide.querySelectorAll('img[data-src]');
+    for (var j = 0; j < imgs.length; j++) {
+      if (imgs[j].hasAttribute('src')) imgs[j].removeAttribute('src');
+    }
+  }
+
+  function updateMediaWindow() {
+    if (!container || !activeSlide) return;
+    var slides = container.querySelectorAll('.reel-slide');
+    var activeIdx = Array.prototype.indexOf.call(slides, activeSlide);
+    if (activeIdx < 0) return;
+
+    for (var i = 0; i < slides.length; i++) {
+      if (Math.abs(i - activeIdx) <= 1) assignSlideMedia(slides[i]);
+      else releaseSlideMedia(slides[i]);
+    }
+  }
+
   // ── IntersectionObserver：进入/离开视口时控制视频 ──────────────
   function ensureObserver() {
     if (reelObserver) return;
     reelObserver = new IntersectionObserver(function (entries) {
+      var entering = null;
       entries.forEach(function (entry) {
         var slide = entry.target;
         if (entry.isIntersecting) {
-          // 暂停其他所有视频
-          pauseAllVideos();
-          // 播放当前 slide 视频
-          var video = slide.querySelector('video');
-          if (video) {
-            video.muted = reelMuted;
-            video.play().catch(function () {});
-          }
-          // 距底部 3 条时预加载更多
-          var slides = container.querySelectorAll('.reel-slide');
-          var idx = Array.prototype.indexOf.call(slides, slide);
-          if (idx >= slides.length - 3) {
-            fetchMore().then(function (posts) {
-              if (posts.length) renderSlides(posts);
-            });
+          if (!entering || entry.intersectionRatio >= entering.intersectionRatio) {
+            entering = entry;
           }
         } else {
-          // 离开视口：暂停该 slide 的视频
-          var video = slide.querySelector('video');
-          if (video) video.pause();
+          var leavingVideo = slide.querySelector('video');
+          if (leavingVideo) leavingVideo.pause();
         }
       });
+
+      if (!entering) return;
+
+      activeSlide = entering.target;
+      pauseAllVideos();
+      updateMediaWindow();
+      playSlideVideo(activeSlide);
+
+      // 距底部 3 条时预加载更多
+      maybeLoadMore();
     }, { threshold: 0.6, root: container });
+  }
+
+  function maybeLoadMore() {
+    if (!activeSlide || reelErrored) return;
+    var slides = container.querySelectorAll('.reel-slide');
+    var idx = Array.prototype.indexOf.call(slides, activeSlide);
+    if (idx >= slides.length - 3) loadMore(false);
   }
 
   // ── 静音切换 ──────────────────────────────────────────────────
   function toggleMute() {
     reelMuted = !reelMuted;
-    var videos = container.querySelectorAll('video');
-    for (var i = 0; i < videos.length; i++) {
-      videos[i].muted = reelMuted;
+    if (container) {
+      var videos = container.querySelectorAll('video');
+      for (var i = 0; i < videos.length; i++) {
+        videos[i].muted = reelMuted;
+      }
     }
     updateMuteBtn();
   }
@@ -261,34 +472,34 @@
     if (!muteBtn) return;
     muteBtn.textContent = reelMuted ? '\uD83D\uDD07' : '\uD83D\uDD0A';
     muteBtn.title = reelMuted ? '取消静音' : '静音';
+    muteBtn.setAttribute('aria-label', reelMuted ? '取消静音' : '静音');
   }
 
   // ── 工具 ──────────────────────────────────────────────────────
   function pauseAllVideos() {
+    if (!container) return;
     var videos = container.querySelectorAll('video');
     for (var i = 0; i < videos.length; i++) {
       if (!videos[i].paused) videos[i].pause();
     }
   }
 
-  function playVisibleVideo() {
-    var slides = container.querySelectorAll('.reel-slide');
-    for (var i = 0; i < slides.length; i++) {
-      var rect = slides[i].getBoundingClientRect();
-      if (rect.top >= 0 && rect.bottom <= window.innerHeight) {
-        var video = slides[i].querySelector('video');
-        if (video) { video.muted = reelMuted; video.play().catch(function () {}); }
-        break;
-      }
+  function pausePageVideos() {
+    var videos = document.querySelectorAll('video');
+    for (var i = 0; i < videos.length; i++) {
+      if (container && container.contains(videos[i])) continue;
+      if (!videos[i].paused) videos[i].pause();
     }
   }
 
-  // ── 键盘 ESC 关闭 ─────────────────────────────────────────────
-  document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape' && overlay && overlay.classList.contains('active')) {
-      closeReel();
-    }
-  });
+  function playSlideVideo(slide) {
+    if (!slide) return;
+    var video = slide.querySelector('video.reel-video');
+    if (!video) return;
+    video.muted = reelMuted;
+    var playing = video.play();
+    if (playing && playing.catch) playing.catch(function () {});
+  }
 
   // ── DOM 就绪后绑定按钮 ─────────────────────────────────────────
   document.addEventListener('DOMContentLoaded', function () {
@@ -298,5 +509,12 @@
     if (openBtn) openBtn.addEventListener('click', openReel);
     if (closeBtn) closeBtn.addEventListener('click', closeReel);
     if (muteBtn)  muteBtn.addEventListener('click', toggleMute);
+
+    if (overlay) {
+      // 原生 dialog 的关闭（含 Esc / 返回手势 / close()）统一在此清理
+      overlay.addEventListener('close', function () {
+        if (!overlay.open) cleanupReel();
+      });
+    }
   });
 })();

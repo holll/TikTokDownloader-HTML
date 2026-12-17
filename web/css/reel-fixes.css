@@ -1,0 +1,57 @@
+/* Reel 全屏层改为原生 <dialog> 后的补齐样式 */
+#reel-overlay {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  color: #fff;
+}
+
+/* 只在打开状态设置 display，避免覆盖 dialog 的关闭态 */
+#reel-overlay[open] {
+  display: block;
+}
+
+#reel-overlay:modal {
+  overscroll-behavior: contain;
+}
+
+#reel-overlay::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: #000;
+}
+
+#reel-overlay[open] #reel-close-btn,
+#reel-overlay[open] #reel-mute-btn {
+  display: flex;
+}
+
+.reel-status {
+  flex-direction: column;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+  box-sizing: border-box;
+}
+
+.reel-status-error {
+  color: rgba(255, 255, 255, 0.9);
+}
+
+.reel-retry-btn {
+  padding: 8px 20px;
+  border: 1px solid rgba(255, 255, 255, 0.4);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.reel-retry-btn:hover {
+  background: rgba(255, 255, 255, 0.2);
+}

@@ -31,3 +31,8 @@ go.work.sum
 # Editor/IDE
 .idea/
 # .vscode/
+
+# Runtime SQLite database (root only)
+/data.db
+/data.db-shm
+/data.db-wal

@@ -2,9 +2,11 @@ package main
 
 import (
 	"embed"
+	"errors"
 	"flag"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -20,9 +22,39 @@ import (
 //go:embed web
 var webFS embed.FS
 
+// resolveHost applies CLI > HOST env > loopback default precedence.
+func resolveHost(cliHost string) string {
+	host := cliHost
+	if host == "" {
+		host = os.Getenv("HOST")
+	}
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	// Accept bracketed IPv6 literals from users; net.JoinHostPort adds its own
+	// brackets around IPv6 addresses.
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	return host
+}
+
+// resolvePort applies CLI > PORT env > 8080 precedence.
+func resolvePort(cliPort string) string {
+	port := cliPort
+	if port == "" {
+		port = os.Getenv("PORT")
+	}
+	if port == "" {
+		port = "8080"
+	}
+	return port
+}
+
 func main() {
 	cliVolumeDir := flag.String("volume-dir", "", "Volume directory path (overrides VOLUME_DIR env)")
 	cliPort := flag.String("port", "", "HTTP server port (overrides PORT env)")
+	cliHost := flag.String("host", "", "HTTP bind host (overrides HOST env; default 127.0.0.1)")
 	cliScanIntv := flag.Duration("scan-interval", 30*time.Minute, "Periodic full-scan interval (0 to disable)")
 	flag.Parse()
 
@@ -48,7 +80,7 @@ func main() {
 	}
 	defer db.Close()
 
-	// Run initial sync in background (only if DB is empty)
+	// Run initial sync in background (logs whether DB is empty, then always scans)
 	go sync.RunInitialSync(volumeDir)
 
 	// Periodic automatic scan
@@ -71,6 +103,12 @@ func main() {
 
 	// ── Router ─────────────────────────────────────────────────
 	r := gin.Default()
+	// Do not trust X-Forwarded-* headers from arbitrary clients. If the app is
+	// placed behind a reverse proxy, only expose it on a trusted network or
+	// behind an authenticating proxy.
+	if err := r.SetTrustedProxies(nil); err != nil {
+		log.Fatalf("禁用 Gin 信任代理失败: %v", err)
+	}
 
 	// API (reads from SQLite)
 	r.GET("/api/users", handler.ListUsers)
@@ -79,33 +117,38 @@ func main() {
 	r.GET("/api/random", handler.GetRandomPosts)
 	r.GET("/api/timeline", handler.GetTimelinePosts)
 
-	// Manual re-sync endpoint
-	// NOTE: after a successful sync, CDN caches for API routes (/api/users, /api/timeline, etc.)
-	// will remain stale until their max-age expires. To purge immediately, trigger a CDN cache
-	// invalidation from your CDN provider after calling this endpoint.
+	// Manual re-sync endpoint. Cache-Control is private/no-store everywhere so
+	// a shared CDN cannot serve stale or user-specific data by default.
 	r.POST("/api/sync", func(c *gin.Context) {
 		log.Println("[api] 收到手动同步请求...")
 		if err := sync.FullScan(volumeDir); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			c.Header("Cache-Control", "private, no-store")
+			if errors.Is(err, sync.ErrBusy) {
+				log.Printf("[api] 手动同步被拒绝: %v", err)
+				c.JSON(http.StatusConflict, gin.H{"error": "sync already in progress"})
+				return
+			}
+			log.Printf("[api] 手动同步失败: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "sync failed"})
 			return
 		}
-		c.Header("Cache-Control", "no-store")
+		c.Header("Cache-Control", "private, no-store")
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 	})
 
-	// Media files (served directly from Volume)
+	// Media files (served directly from Volume, only when registered in DB)
 	r.GET("/media/:uid/:file", handler.ServeMedia)
+	r.HEAD("/media/:uid/:file", handler.ServeMedia)
 
 	// SPA pages - from embedded FS
-	// no-cache: CDN/browser must revalidate each time, but may serve from cache if 304.
-	// This ensures users always get the latest HTML shell without forcing a full re-download.
+	// private, no-cache: browsers must revalidate each time, but may use 304.
 	r.GET("/", func(c *gin.Context) {
 		data, err := fs.ReadFile(webFS, "web/index.html")
 		if err != nil {
 			c.Status(http.StatusNotFound)
 			return
 		}
-		c.Header("Cache-Control", "no-cache")
+		c.Header("Cache-Control", "private, no-cache")
 		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
 	})
 	r.GET("/user/:uid", func(c *gin.Context) {
@@ -114,7 +157,7 @@ func main() {
 			c.Status(http.StatusNotFound)
 			return
 		}
-		c.Header("Cache-Control", "no-cache")
+		c.Header("Cache-Control", "private, no-cache")
 		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
 	})
 	r.GET("/random", func(c *gin.Context) {
@@ -123,7 +166,7 @@ func main() {
 			c.Status(http.StatusNotFound)
 			return
 		}
-		c.Header("Cache-Control", "no-cache")
+		c.Header("Cache-Control", "private, no-cache")
 		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
 	})
 	r.GET("/timeline", func(c *gin.Context) {
@@ -132,18 +175,18 @@ func main() {
 			c.Status(http.StatusNotFound)
 			return
 		}
-		c.Header("Cache-Control", "no-cache")
+		c.Header("Cache-Control", "private, no-cache")
 		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
 	})
 
-	// Static assets - from embedded FS (with cache headers)
+	// Static assets - from embedded FS
 	r.GET("/favicon.png", func(c *gin.Context) {
 		data, err := fs.ReadFile(webFS, "web/favicon.png")
 		if err != nil {
 			c.Status(http.StatusNotFound)
 			return
 		}
-		c.Header("Cache-Control", "public, max-age=86400")
+		c.Header("Cache-Control", "private, no-cache")
 		c.Data(http.StatusOK, "image/png", data)
 	})
 	r.GET("/css/*filepath", func(c *gin.Context) {
@@ -153,7 +196,7 @@ func main() {
 			c.Status(http.StatusNotFound)
 			return
 		}
-		c.Header("Cache-Control", "public, max-age=3600")
+		c.Header("Cache-Control", "private, no-cache")
 		c.Data(http.StatusOK, "text/css; charset=utf-8", data)
 	})
 	r.GET("/js/*filepath", func(c *gin.Context) {
@@ -163,25 +206,37 @@ func main() {
 			c.Status(http.StatusNotFound)
 			return
 		}
-		c.Header("Cache-Control", "public, max-age=3600")
+		c.Header("Cache-Control", "private, no-cache")
 		c.Data(http.StatusOK, "application/javascript; charset=utf-8", data)
 	})
 
 	// ── Start ──────────────────────────────────────────────────
-	port := *cliPort
-	if port == "" {
-		port = os.Getenv("PORT")
-	}
-	if port == "" {
-		port = "8080"
-	}
+	host := resolveHost(*cliHost)
+	port := resolvePort(*cliPort)
+	addr := net.JoinHostPort(host, port)
 
-	log.Printf("TikTokDownloader server starting on :%s", port)
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		log.Printf("[warn] 正在监听非回环地址 %s；仅应部署于可信网络或认证反向代理之后", host)
+	}
+	log.Printf("TikTokDownloader server starting on %s", addr)
 	log.Printf("  Volume dir: %s", volumeDir)
 	log.Printf("  Web files:  embedded")
 	log.Printf("  DB path:    %s", dbPath)
 
-	if err := r.Run(":" + port); err != nil {
+	// CrossOriginProtection rejects cross-site browser POSTs (CSRF) while
+	// allowing same-origin and non-browser clients. No WriteTimeout is set so
+	// legitimate large media downloads are not cut off; request header/body
+	// reads and idle keep-alives remain bounded.
+	crossOrigin := http.NewCrossOriginProtection()
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           crossOrigin.Handler(r),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
 }

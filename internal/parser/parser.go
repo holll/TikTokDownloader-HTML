@@ -115,9 +115,13 @@ func GroupPosts(files []*models.MediaFile) []models.Post {
 
 	posts := make([]models.Post, 0, len(groups))
 	for _, group := range groups {
-		// Sort files within post by part number
+		// Sort files within a post by part number, then by filename so that
+		// equal part numbers have a deterministic order.
 		sort.Slice(group, func(i, j int) bool {
-			return group[i].Part < group[j].Part
+			if group[i].Part != group[j].Part {
+				return group[i].Part < group[j].Part
+			}
+			return group[i].Filename < group[j].Filename
 		})
 
 		media := make([]models.Media, 0, len(group))
@@ -149,9 +153,20 @@ func GroupPosts(files []*models.MediaFile) []models.Post {
 		})
 	}
 
-	// Sort reverse-chronological
+	// Sort reverse-chronological. Posts that share a timestamp (for example
+	// photo and video groups) are ordered by their deterministic AwemeID and
+	// media type so repeated scans produce the same sequence.
 	sort.Slice(posts, func(i, j int) bool {
-		return posts[i].CreateTime > posts[j].CreateTime
+		if posts[i].CreateTime != posts[j].CreateTime {
+			return posts[i].CreateTime > posts[j].CreateTime
+		}
+		if posts[i].AwemeID != posts[j].AwemeID {
+			return posts[i].AwemeID < posts[j].AwemeID
+		}
+		if posts[i].MediaTypeCN != posts[j].MediaTypeCN {
+			return posts[i].MediaTypeCN < posts[j].MediaTypeCN
+		}
+		return posts[i].Desc < posts[j].Desc
 	})
 
 	return posts
@@ -160,22 +175,35 @@ func GroupPosts(files []*models.MediaFile) []models.Post {
 // ── Utility ──────────────────────────────────────────────────
 
 // CollectMediaFiles reads all media files from a user directory,
-// parses them, and returns the valid ones.
+// parses them, and returns the valid ones. Errors are ignored; callers that
+// must roll back an index on read failure should use CollectMediaFilesChecked.
 func CollectMediaFiles(dirPath string) []*models.MediaFile {
+	files, _ := CollectMediaFilesChecked(dirPath)
+	return files
+}
+
+// CollectMediaFilesChecked is like CollectMediaFiles but returns directory and
+// entry metadata errors. Only regular files (not symlinks, FIFOs, devices or
+// directories) are considered media files.
+func CollectMediaFilesChecked(dirPath string) ([]*models.MediaFile, error) {
 	entries, err := os.ReadDir(dirPath)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var files []*models.MediaFile
 	for _, e := range entries {
-		if e.IsDir() {
+		info, err := e.Info()
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
 			continue
 		}
 		if mf := ParseFilename(e.Name()); mf != nil {
 			files = append(files, mf)
 		}
 	}
-	return files
+	return files, nil
 }
 
 // FindFirstImage returns the filename of the first image in posts

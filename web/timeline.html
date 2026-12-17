@@ -6,28 +6,31 @@
 <title>最新动态 · 抖音作品存档</title>
 <link rel="stylesheet" href="/css/style.css">
 <link rel="stylesheet" href="/css/nav.css">
+<link rel="stylesheet" href="/css/reel-fixes.css">
 </head>
 <body>
-<div class="nav-bar">
+<nav class="nav-bar" aria-label="主导航">
   <a href="/" class="nav-item">📁 总索引</a>
   <a href="/random" class="nav-item">🎲 随机推荐</a>
-  <a href="/timeline" class="nav-item active">📺 最新动态</a>
-</div>
-<div class="header">
-  <h1>最新动态</h1>
-  <div class="stats" id="feed-stats">加载中...</div>
-</div>
-<div class="container" id="posts-container"></div>
-<div id="sentinel" style="height:1px"></div>
+  <a href="/timeline" class="nav-item active" aria-current="page">📺 最新动态</a>
+</nav>
+<main>
+  <div class="header">
+    <h1>最新动态</h1>
+    <div class="stats" id="feed-stats">加载中...</div>
+  </div>
+  <div class="container" id="posts-container"></div>
+  <div id="sentinel" style="height:1px"></div>
+</main>
 
 <!-- Lightbox -->
 <div class="lightbox" id="lightbox">
-  <button class="lightbox-close" onclick="closeLightbox()">&times;</button>
-  <button class="lightbox-nav lightbox-prev" id="lb-prev" onclick="lbNavigate(-1)">&#8249;</button>
+  <button type="button" class="lightbox-close" onclick="closeLightbox()">&times;</button>
+  <button type="button" class="lightbox-nav lightbox-prev" id="lb-prev" onclick="lbNavigate(-1)">&#8249;</button>
   <div class="lightbox-inner" id="lightbox-inner">
     <div id="lightbox-content"></div>
   </div>
-  <button class="lightbox-nav lightbox-next" id="lb-next" onclick="lbNavigate(1)">&#8250;</button>
+  <button type="button" class="lightbox-nav lightbox-next" id="lb-next" onclick="lbNavigate(1)">&#8250;</button>
   <div class="lightbox-counter" id="lb-counter"></div>
   <div class="lightbox-zoom-hint">滚轮缩放 · 拖拽移动 · ← → 切换 · ESC关闭</div>
 </div>

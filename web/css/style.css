@@ -43,7 +43,7 @@ a:hover {
   text-align: center;
   position: -webkit-sticky;
   position: sticky;
-  top: 0;
+  top: var(--nav-offset, 50px);
   z-index: 10;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
   -webkit-user-select: none;
@@ -137,6 +137,18 @@ a:hover {
   overflow: hidden;
   border-radius: 4px;
   min-width: 0;              /* 防止 Grid 子项内容溢出容器 */
+  width: 100%;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  text-align: inherit;
+  appearance: none;
+  -webkit-appearance: none;
+}
+.media-item:focus-visible {
+  outline: 2px solid #fe2c55;
+  outline-offset: 2px;
 }
 .media-item img {
   display: block;
@@ -178,7 +190,6 @@ a:hover {
    Lightbox
    ═══════════════════════════════════════════════════════════════ */
 .lightbox {
-  display: none;
   position: fixed;
   top: 0;
   left: 0;
@@ -191,8 +202,29 @@ a:hover {
   overflow: hidden;
   overscroll-behavior: contain;
 }
+/* 脚本会把旧的非 dialog 容器升级为原生 dialog，保留降级兼容 */
+.lightbox:not(dialog) {
+  display: none;
+}
+.lightbox[open],
 .lightbox.active {
   display: flex;
+}
+dialog.lightbox {
+  border: 0;
+  padding: 0;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  color: inherit;
+}
+dialog.lightbox:modal {
+  overscroll-behavior: contain;
+}
+dialog.lightbox::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: transparent;
 }
 
 .lightbox-inner {
@@ -400,7 +432,7 @@ a:hover {
   padding: 12px 16px;
   position: -webkit-sticky;
   position: sticky;
-  top: 0;
+  top: var(--nav-offset, 50px);
   background: #f5f5f5;
   z-index: 99;
 }
@@ -500,6 +532,8 @@ a:hover {
   justify-content: center;
   cursor: pointer;
   border: 1.5px solid #ddd;
+  padding: 0;
+  font-family: inherit;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
   transition: transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.25s, color 0.15s, border-color 0.15s;
   user-select: none;
@@ -532,11 +566,19 @@ a:hover {
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  border: none;
+  padding: 0;
+  font-family: inherit;
   box-shadow: 0 4px 16px rgba(254, 44, 85, 0.35);
   transition: transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.25s;
   user-select: none;
   -webkit-user-select: none;
   -webkit-tap-highlight-color: transparent;
+}
+.order-trigger:focus-visible,
+.date-trigger:focus-visible {
+  outline: 2px solid #111;
+  outline-offset: 3px;
 }
 .date-trigger:hover {
   transform: scale(1.1);
@@ -555,7 +597,7 @@ a:hover {
   position: fixed;
   bottom: 84px;
   right: 16px;
-  z-index: 205;
+  z-index: 220;
   width: 210px;
   max-height: 55vh;
   overflow-y: auto;
@@ -577,6 +619,9 @@ a:hover {
   transform: scale(1) translateY(0);
   opacity: 1;
 }
+.date-panel[hidden] {
+  display: none;
+}
 .date-panel::-webkit-scrollbar {
   width: 4px;
 }
@@ -595,10 +640,20 @@ a:hover {
   color: #555;
   border-radius: 8px;
   cursor: pointer;
+  border: 0;
+  background: transparent;
+  width: 100%;
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
   transition: background 0.15s, color 0.15s;
   user-select: none;
   -webkit-user-select: none;
   -webkit-tap-highlight-color: transparent;
+}
+.dp-month:focus-visible {
+  outline: 2px solid #fe2c55;
+  outline-offset: -2px;
 }
 .dp-month:hover {
   background: rgba(254, 44, 85, 0.08);
