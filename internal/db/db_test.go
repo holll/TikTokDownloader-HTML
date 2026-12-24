@@ -5,11 +5,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"TikTokDownloader-HTML/internal/models"
 )
@@ -374,36 +376,231 @@ func TestOpenMigratesLegacySchemaPreservingData(t *testing.T) {
 }
 
 func TestOpenLegacySchemaConcurrently(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "legacy-concurrent.db")
-	createLegacyDB(t, path)
+	const (
+		rounds = 5
+		n      = 8
+	)
+	for round := 0; round < rounds; round++ {
+		path := filepath.Join(t.TempDir(), "legacy-concurrent.db")
+		createLegacyDB(t, path)
 
-	const n = 4
-	errs := make(chan error, n)
-	for i := 0; i < n; i++ {
-		go func() {
-			d, err := Open(path)
-			if err == nil {
-				err = d.Close()
+		errs := make(chan error, n)
+		for i := 0; i < n; i++ {
+			go func() {
+				d, err := Open(path)
+				if err == nil {
+					err = d.Close()
+				}
+				errs <- err
+			}()
+		}
+		for i := 0; i < n; i++ {
+			if err := <-errs; err != nil {
+				t.Fatalf("round %d concurrent Open failed: %v", round, err)
 			}
-			errs <- err
-		}()
-	}
-	for i := 0; i < n; i++ {
-		if err := <-errs; err != nil {
-			t.Fatalf("concurrent Open failed: %v", err)
+		}
+
+		d, err := Open(path)
+		if err != nil {
+			t.Fatalf("round %d reopen: %v", round, err)
+		}
+		var users, posts, media int
+		if err := d.QueryRow("SELECT COUNT(*) FROM users").Scan(&users); err != nil {
+			d.Close()
+			t.Fatal(err)
+		}
+		if err := d.QueryRow("SELECT COUNT(*) FROM posts").Scan(&posts); err != nil {
+			d.Close()
+			t.Fatal(err)
+		}
+		if err := d.QueryRow("SELECT COUNT(*) FROM media").Scan(&media); err != nil {
+			d.Close()
+			t.Fatal(err)
+		}
+		if users != 2 || posts != 1 || media != 1 {
+			d.Close()
+			t.Fatalf("round %d counts users=%d posts=%d media=%d, want 2/1/1", round, users, posts, media)
+		}
+		for uid, want := range map[string]string{
+			"12345": "UID12345_北辰_发布作品",
+			"67890": "UID67890_青禾_发布作品",
+		} {
+			var dirName string
+			if err := d.QueryRow("SELECT dir_name FROM users WHERE uid = ?", uid).Scan(&dirName); err != nil {
+				d.Close()
+				t.Fatalf("round %d user %s: %v", round, uid, err)
+			}
+			if dirName != want {
+				d.Close()
+				t.Fatalf("round %d user %s dir_name = %q, want %q", round, uid, dirName, want)
+			}
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("round %d close: %v", round, err)
 		}
 	}
+}
 
-	d, err := Open(path)
+// sqliteTestDSN returns the production DSN with a shorter busy timeout so lock
+// contention tests stay fast.
+func sqliteTestDSN(t *testing.T, path string, busyTimeoutMS int) string {
+	t.Helper()
+	dsn, err := sqliteURI(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	q["_pragma"] = []string{
+		fmt.Sprintf("busy_timeout(%d)", busyTimeoutMS),
+		"journal_mode(WAL)",
+		"foreign_keys(1)",
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+func TestMigrateRetriesBusyTransaction(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "retry.db")
+	createLegacyDB(t, path)
+
+	holder, err := sql.Open("sqlite", sqliteTestDSN(t, path, 5000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	htx, err := holder.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("holder begin: %v", err)
+	}
+	defer htx.Rollback()
+	if _, err := htx.Exec("UPDATE users SET nickname = nickname"); err != nil {
+		t.Fatalf("holder update: %v", err)
+	}
+
+	d, err := sql.Open("sqlite", sqliteTestDSN(t, path, 50))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer d.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	errc := make(chan error, 1)
+	go func() { errc <- migrateContext(ctx, d) }()
+
+	// Keep the write lock long enough for at least one migration attempt to
+	// receive SQLITE_BUSY, then release it so a later retry can succeed.
+	time.Sleep(400 * time.Millisecond)
+	if err := htx.Commit(); err != nil {
+		t.Fatalf("holder commit: %v", err)
+	}
+	if err := <-errc; err != nil {
+		t.Fatalf("migrate retry failed: %v", err)
+	}
+
 	var dirName string
 	if err := d.QueryRow("SELECT dir_name FROM users WHERE uid = '12345'").Scan(&dirName); err != nil {
 		t.Fatal(err)
 	}
 	if dirName != "UID12345_北辰_发布作品" {
 		t.Fatalf("dir_name = %q", dirName)
+	}
+}
+
+func TestMigrateContextRespectsDeadlineWhileLocked(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "deadline.db")
+	createLegacyDB(t, path)
+
+	holder, err := sql.Open("sqlite", sqliteTestDSN(t, path, 5000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	htx, err := holder.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("holder begin: %v", err)
+	}
+	defer htx.Rollback()
+	if _, err := htx.Exec("UPDATE users SET nickname = nickname"); err != nil {
+		t.Fatalf("holder update: %v", err)
+	}
+
+	d, err := sql.Open("sqlite", sqliteTestDSN(t, path, 50))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err = migrateContext(ctx, d)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("migration unexpectedly succeeded while the database was locked")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("migration ignored context deadline: took %v (error: %v)", elapsed, err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) && !strings.Contains(strings.ToLower(err.Error()), "deadline exceeded") {
+		t.Fatalf("migration error = %v, want context deadline exceeded", err)
+	}
+}
+
+func TestMigrateDoesNotRetryPermanentErrorsAndRollsBack(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "permanent.db")
+	createLegacyDB(t, path)
+
+	raw, err := sql.Open("sqlite", sqliteTestDSN(t, path, 5000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`CREATE TRIGGER reject_user_update
+		BEFORE UPDATE ON users
+		BEGIN
+			SELECT RAISE(ABORT, 'user update rejected');
+		END`); err != nil {
+		raw.Close()
+		t.Fatalf("create trigger: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := sql.Open("sqlite", sqliteTestDSN(t, path, 5000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	start := time.Now()
+	err = migrateContext(context.Background(), d)
+	if err == nil {
+		t.Fatal("migration unexpectedly succeeded despite the rejecting trigger")
+	}
+	if !strings.Contains(err.Error(), "user update rejected") {
+		t.Fatalf("migration error = %v, want trigger error", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("permanent error was retried for %v: %v", elapsed, err)
+	}
+
+	var dirNameColumns int
+	if err := d.QueryRow("SELECT COUNT(*) FROM pragma_table_info('users') WHERE name = 'dir_name'").Scan(&dirNameColumns); err != nil {
+		t.Fatal(err)
+	}
+	if dirNameColumns != 0 {
+		t.Fatal("failed migration left users.dir_name behind; rollback did not restore the legacy schema")
+	}
+	var nickname string
+	if err := d.QueryRow("SELECT nickname FROM users WHERE uid = '12345'").Scan(&nickname); err != nil {
+		t.Fatal(err)
+	}
+	if nickname != "北辰" {
+		t.Fatalf("legacy row changed after failed migration: nickname = %q", nickname)
 	}
 }

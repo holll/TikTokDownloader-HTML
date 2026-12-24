@@ -10,8 +10,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
-	_ "modernc.org/sqlite"
+	sqlite "modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 
 	"TikTokDownloader-HTML/internal/models"
 )
@@ -100,7 +102,81 @@ func sqliteURI(dbPath string) (string, error) {
 
 // ── Migrations ────────────────────────────────────────────────
 
+const (
+	// migrationTimeout bounds how long Open may keep retrying a migration
+	// that keeps losing SQLite lock races. The per-attempt busy handler still
+	// waits up to the DSN's busy_timeout(5000) before returning SQLITE_BUSY.
+	migrationTimeout        = 30 * time.Second
+	migrationMaxAttempts    = 8
+	migrationInitialBackoff = 10 * time.Millisecond
+	migrationMaxBackoff     = 500 * time.Millisecond
+)
+
+// migrate runs the schema migration with a bounded retry budget.
 func migrate(d *sql.DB) error {
+	ctx, cancel := context.WithTimeout(context.Background(), migrationTimeout)
+	defer cancel()
+	return migrateContext(ctx, d)
+}
+
+// migrateContext retries the whole migration transaction when SQLite reports
+// BUSY/LOCKED. Concurrent first-open or legacy-schema upgrades can fail before
+// the busy handler can help (for example while a new connection applies its
+// journal_mode pragma or when a lock attempt races another writer). Each
+// attempt uses its own BEGIN IMMEDIATE transaction and is rolled back before
+// the next attempt, so DDL and legacy backfills are never partially applied or
+// applied twice. Non-transient errors are returned immediately.
+func migrateContext(ctx context.Context, d *sql.DB) error {
+	backoff := migrationInitialBackoff
+	var lastErr error
+	for attempt := 1; attempt <= migrationMaxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("migration canceled: %w", err)
+		}
+		err := migrateTx(ctx, d)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !isSQLiteBusy(err) || attempt == migrationMaxAttempts {
+			break
+		}
+
+		// Wait before retrying the entire transaction. Respect context
+		// cancellation/deadline while waiting so shutdown is not blocked.
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("migration interrupted while waiting to retry: %w (last error: %v)", ctx.Err(), lastErr)
+		case <-timer.C:
+		}
+		backoff *= 2
+		if backoff > migrationMaxBackoff {
+			backoff = migrationMaxBackoff
+		}
+	}
+	if lastErr != nil && isSQLiteBusy(lastErr) && ctx.Err() != nil {
+		return fmt.Errorf("migration canceled after retries: %w (last error: %v)", ctx.Err(), lastErr)
+	}
+	return lastErr
+}
+
+// isSQLiteBusy reports whether err is a transient SQLite lock conflict.
+// Extended result codes share the low 8-bit primary code.
+func isSQLiteBusy(err error) bool {
+	var sqliteErr *sqlite.Error
+	if !errors.As(err, &sqliteErr) {
+		return false
+	}
+	code := sqliteErr.Code() & 0xff
+	return code == sqlite3.SQLITE_BUSY || code == sqlite3.SQLITE_LOCKED
+}
+
+// migrateTx applies the schema migration in one immediate transaction. Any
+// error rolls the transaction back before returning, leaving the schema and
+// legacy rows untouched for a later retry.
+func migrateTx(ctx context.Context, d *sql.DB) error {
 	ddl := `
 	CREATE TABLE IF NOT EXISTS users (
 		uid      TEXT PRIMARY KEY,
@@ -142,30 +218,32 @@ func migrate(d *sql.DB) error {
 		posts_count INTEGER
 	);
 	`
-	ctx := context.Background()
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("begin migration transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	if _, err := tx.ExecContext(ctx, ddl); err != nil {
-		return err
+		return fmt.Errorf("apply schema: %w", err)
 	}
 
 	hasDirName, err := tableHasColumn(ctx, tx, "users", "dir_name")
 	if err != nil {
-		return err
+		return fmt.Errorf("inspect users schema: %w", err)
 	}
 	if !hasDirName {
 		if _, err := tx.ExecContext(ctx, "ALTER TABLE users ADD COLUMN dir_name TEXT NOT NULL DEFAULT ''"); err != nil {
-			return err
+			return fmt.Errorf("add users.dir_name: %w", err)
 		}
 		if err := backfillUserDirName(ctx, tx); err != nil {
-			return err
+			return fmt.Errorf("backfill users.dir_name: %w", err)
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit migration: %w", err)
+	}
+	return nil
 }
 
 // tableHasColumn inspects PRAGMA table_info for the given table.
