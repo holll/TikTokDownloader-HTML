@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<meta name="viewport" content="width=device-width,initial-scale=1.0,viewport-fit=cover">
 <title>抖音作品存档 · 总索引</title>
 <link rel="icon" href="/favicon.png">
 <link rel="stylesheet" href="/css/style.css">
@@ -17,11 +17,12 @@
 <main class="container">
   <div class="index-header">
     <h1>抖音作品存档</h1>
-    <p id="index-meta">加载中...</p>
+    <p id="index-meta" role="status"></p>
   </div>
   <div class="search-bar">
-    <input type="text" id="search-input" class="search-input" placeholder="搜索用户..." aria-label="搜索用户" oninput="filterUsers()">
+    <input type="search" id="search-input" class="search-input" placeholder="搜索用户..." aria-label="搜索用户" oninput="filterUsers()">
   </div>
+  <p class="list-status" id="list-status" role="status">正在加载用户…</p>
   <div class="index-grid" id="user-grid"></div>
 </main>
 <div class="footer">Douyin Media Archive</div>

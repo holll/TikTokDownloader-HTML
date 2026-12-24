@@ -11,10 +11,14 @@ const (
 	// CacheControlNoStore is the default for every response until a handler
 	// knows the response succeeded, and for all API/error outcomes.
 	CacheControlNoStore = "private, no-store"
-	// CacheControlHTML is short-lived because page URLs are not content-hashed.
-	CacheControlHTML = "public, max-age=60, stale-while-revalidate=300"
-	// CacheControlStatic is conservative because asset URLs are not versioned.
+	// CacheControlHTML keeps the shell revalidated while retaining browser
+	// back-forward-cache eligibility; the HTML contains current hashed asset URLs.
+	CacheControlHTML = "public, max-age=0, must-revalidate"
+	// CacheControlStatic is conservative for legacy, unversioned asset URLs.
 	CacheControlStatic = "public, max-age=300, stale-while-revalidate=86400"
+	// CacheControlHashedStatic is safe because the URL changes whenever the
+	// embedded asset bytes change.
+	CacheControlHashedStatic = "public, max-age=31536000, immutable"
 	// CacheControlMedia is justified because media URLs contain the original
 	// timestamped filename. Overwriting a registered file at the same URL
 	// requires an explicit CDN purge (or a renamed file).

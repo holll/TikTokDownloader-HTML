@@ -8,8 +8,10 @@
   let dragOriginX = 0, dragOriginY = 0;
   let dragMoved = false;
   let lastPinchDist = 0;
-  let swipeStartX = 0, swipeStartY = 0;
+  let swipeStart = null;
+  let pinching = false;
   let lbGroup = [], lbIndex = 0;
+  let $opener = null;
 
   /* ── Cached DOM references ──────────────────────────────────── */
   let $lightbox, $content, $counter, $prev, $next, $inner, $close;
@@ -20,6 +22,9 @@
     if (!el || el.tagName === "DIALOG") return el;
     if (typeof HTMLDialogElement === "undefined" ||
         typeof HTMLDialogElement.prototype.showModal !== "function") {
+      el.setAttribute("role", "dialog");
+      el.setAttribute("aria-modal", "true");
+      if (!el.hasAttribute("aria-label")) el.setAttribute("aria-label", "媒体预览");
       return el;
     }
     const dialog = document.createElement("dialog");
@@ -36,6 +41,10 @@
     if (!$lightbox) return;
     if ($lightbox.tagName === "DIALOG" && !$lightbox.hasAttribute("aria-label")) {
       $lightbox.setAttribute("aria-label", "媒体预览");
+    }
+    if ($lightbox.tagName !== "DIALOG") {
+      $lightbox.setAttribute("role", "dialog");
+      $lightbox.setAttribute("aria-modal", "true");
     }
     $content  = document.getElementById("lightbox-content");
     $counter  = document.getElementById("lb-counter");
@@ -101,6 +110,9 @@
     releaseMedia();
     lbIndex = idx;
     lbScale = 1; lbX = 0; lbY = 0;
+    $inner.classList.toggle("image-gesture", isImageItem());
+    const hint = $lightbox.querySelector(".lightbox-zoom-hint");
+    if (hint) hint.hidden = !isImageItem();
 
     if (item.type === "video") {
       const video = document.createElement("video");
@@ -109,22 +121,31 @@
       video.setAttribute("playsinline", "");
       video.setAttribute("webkit-playsinline", "");
       video.setAttribute("preload", "metadata");
+      video.setAttribute("aria-label", "视频预览");
+      const status = document.createElement("div");
+      status.className = "lightbox-media-status";
+      status.setAttribute("role", "status");
+      status.setAttribute("aria-live", "polite");
+      status.textContent = "正在加载视频…";
+      const setStatus = (message, visible) => {
+        status.textContent = message || "";
+        status.hidden = !visible;
+      };
+      video.addEventListener("loadstart", () => setStatus("正在加载视频…", true));
+      video.addEventListener("waiting", () => setStatus("正在缓冲…", true));
+      video.addEventListener("stalled", () => setStatus("网络较慢，正在缓冲…", true));
+      video.addEventListener("loadeddata", () => setStatus("", false));
+      video.addEventListener("canplay", () => setStatus("", false));
+      video.addEventListener("playing", () => setStatus("", false));
+      video.addEventListener("error", () => setStatus("视频加载失败，请重试", true));
       video.src = item.src || "";
-      video.style.maxWidth = "90vw";
-      video.style.maxHeight = "90vh";
       $content.appendChild(video);
+      $content.appendChild(status);
     } else {
       const img = document.createElement("img");
       img.alt = "媒体图片 " + (idx + 1);
       img.draggable = false;
       img.src = item.src || "";
-      img.style.maxWidth = "90vw";
-      img.style.maxHeight = "90vh";
-      img.style.objectFit = "contain";
-      img.style.transformOrigin = "center center";
-      img.style.userSelect = "none";
-      img.style.pointerEvents = "none";
-      img.style.touchAction = "none";
       $content.appendChild(img);
     }
 
@@ -161,8 +182,8 @@
     lbGroup = []; lbIndex = 0;
     isDragging = false;
     lastPinchDist = 0;
-    swipeStartX = 0;
-    swipeStartY = 0;
+    swipeStart = null;
+    pinching = false;
   }
 
   window.lbOpen = function (el) {
@@ -176,6 +197,7 @@
 
     cacheDom();
     if (!$lightbox || !$content) return;
+    $opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     isDragging = false;
     dragMoved = false;
 
@@ -192,6 +214,13 @@
     lbShowImage(parseInt(el.dataset.idx, 10) || 0);
   };
 
+  function restoreFocus() {
+    if ($opener && $opener.isConnected) {
+      try { $opener.focus({ preventScroll: true }); } catch (e) { try { $opener.focus(); } catch (ignored) {} }
+    }
+    $opener = null;
+  }
+
   function closeLightbox() {
     if (!$lightbox) return;
     cleanupLightbox();
@@ -203,6 +232,7 @@
       }
     }
     $lightbox.classList.remove("active");
+    restoreFocus();
   }
 
   /* ── Event listeners ─────────────────────────────────────────── */
@@ -227,7 +257,7 @@
   });
 
   /* 原生 dialog 的 Esc/关闭按钮都会触发 close，统一释放媒体资源 */
-  $lightbox.addEventListener("close", cleanupLightbox);
+  $lightbox.addEventListener("close", function () { cleanupLightbox(); restoreFocus(); });
 
   /* Mouse wheel zoom */
   $lightbox.addEventListener("wheel", function (e) {
@@ -265,65 +295,73 @@
     if (e.target === this && !dragMoved) closeLightbox();
   });
 
-  /* ── Touch: drag + pinch + swipe ─────────────── */
+  /* At base zoom, one finger swipes; when zoomed, it pans. */
   $inner.addEventListener("touchstart", function (e) {
-    if (e.touches.length === 2) {
+    if (!isImageItem()) return;
+    if (e.touches.length > 1) {
+      pinching = true;
+      swipeStart = null;
+      isDragging = false;
       lastPinchDist = Math.hypot(
         e.touches[0].clientX - e.touches[1].clientX,
         e.touches[0].clientY - e.touches[1].clientY
       );
-      isDragging = false;
-    } else if (e.touches.length === 1) {
-      swipeStartX = e.touches[0].clientX;
-      swipeStartY = e.touches[0].clientY;
-      if (isImageItem()) {
-        isDragging = true;
-        dragMoved = false;
-        dragStartX = e.touches[0].clientX;
-        dragStartY = e.touches[0].clientY;
-        dragOriginX = lbX;
-        dragOriginY = lbY;
-      }
+      return;
     }
-  }, { passive: false });
+    if (pinching) return;
+    const touch = e.touches[0];
+    dragMoved = false;
+    dragStartX = touch.clientX;
+    dragStartY = touch.clientY;
+    dragOriginX = lbX;
+    dragOriginY = lbY;
+    isDragging = lbScale > 1;
+    swipeStart = isDragging ? null : { x: touch.clientX, y: touch.clientY };
+  }, { passive: true });
 
   $inner.addEventListener("touchmove", function (e) {
-    if (e.touches.length === 2) {
-      e.preventDefault();
+    if (!isImageItem()) return;
+    if (e.cancelable) e.preventDefault();
+    dragMoved = true;
+    if (e.touches.length >= 2) {
       const dist = Math.hypot(
         e.touches[0].clientX - e.touches[1].clientX,
         e.touches[0].clientY - e.touches[1].clientY
       );
       if (lastPinchDist > 0) {
-        lbScale = Math.min(Math.max(lbScale * (dist / lastPinchDist), 0.5), 8);
+        lbScale = Math.min(Math.max(lbScale * (dist / lastPinchDist), 1), 8);
+        if (lbScale === 1) lbX = lbY = 0;
         applyTransform();
       }
       lastPinchDist = dist;
-    } else if (e.touches.length === 1 && isDragging) {
-      e.preventDefault();
-      dragMoved = true;
-      lbX = dragOriginX + (e.touches[0].clientX - dragStartX);
-      lbY = dragOriginY + (e.touches[0].clientY - dragStartY);
+    } else if (!pinching && isDragging && e.touches.length === 1) {
+      lbX = dragOriginX + e.touches[0].clientX - dragStartX;
+      lbY = dragOriginY + e.touches[0].clientY - dragStartY;
       applyTransform();
     }
   }, { passive: false });
 
+  function resetTouch() {
+    isDragging = false;
+    pinching = false;
+    lastPinchDist = 0;
+    swipeStart = null;
+  }
+
   $inner.addEventListener("touchend", function (e) {
-    if (!dragMoved && swipeStartX !== 0) {
-      const touch = e.changedTouches[0];
-      if (touch) {
-        const dx = touch.clientX - swipeStartX;
-        const dy = touch.clientY - swipeStartY;
-        if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.5) {
-          lbNavigate(dx < 0 ? 1 : -1);
-        }
+    if (!isImageItem() || e.touches.length) return;
+    const touch = e.changedTouches[0];
+    if (swipeStart && touch) {
+      const dx = touch.clientX - swipeStart.x;
+      const dy = touch.clientY - swipeStart.y;
+      if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+        if (e.cancelable) e.preventDefault();
+        lbNavigate(dx < 0 ? 1 : -1);
       }
     }
-    isDragging = false;
-    lastPinchDist = 0;
-    swipeStartX = 0;
-    swipeStartY = 0;
-  });
+    resetTouch();
+  }, { passive: false });
+  $inner.addEventListener("touchcancel", resetTouch);
 
   // Expose for HTML onclick handlers
   window.closeLightbox = closeLightbox;

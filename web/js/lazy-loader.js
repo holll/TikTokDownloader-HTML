@@ -39,12 +39,22 @@
     _videoObserver = new IntersectionObserver(function (entries) {
       entries.forEach(function (entry) {
         var video = entry.target;
-        // 视频离开视口（不可见）时暂停
-        if (!entry.isIntersecting && !video.paused) {
-          video.pause();
-          if (_activeVideo === video) {
-            _activeVideo = null;
+        if (entry.isIntersecting) {
+          var deferredSrc = video.getAttribute('data-media-src');
+          if (deferredSrc && !video.getAttribute('src')) {
+            video.setAttribute('src', deferredSrc);
+            video.load();
           }
+          return;
+        }
+        // 远离视口时暂停并释放解码/网络资源；保留地址以便恢复。
+        if (!video.paused) video.pause();
+        if (_activeVideo === video) _activeVideo = null;
+        var currentSrc = video.getAttribute('src');
+        if (currentSrc) {
+          video.setAttribute('data-media-src', currentSrc);
+          video.removeAttribute('src');
+          try { video.load(); } catch (err) {}
         }
       });
     }, {
@@ -105,8 +115,9 @@
     el.setAttribute('src', src);
     el.removeAttribute('data-src');
 
-    // 对 video：主动调用 load() 触发资源加载，显示第一帧预览
+    // 记录可恢复地址；离屏后会移除 src，回到视口时恢复。
     if (el.tagName === 'VIDEO') {
+      el.setAttribute('data-media-src', src);
       if (el.dataset.poster) {
         el.setAttribute('poster', el.dataset.poster);
       }

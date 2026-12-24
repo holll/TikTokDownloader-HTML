@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -81,6 +82,73 @@ func assertMainSecurityHeaders(t *testing.T, w *httptest.ResponseRecorder) {
 	}
 	if got := w.Header().Get("Server"); got != "" {
 		t.Errorf("Server = %q, want header absent", got)
+	}
+}
+
+func TestHashedAssetURLsAndHTMLReferences(t *testing.T) {
+	h := newTestHTTPHandler(t)
+	assets := buildAssetManifest()
+
+	for _, sourceKey := range []string{"css/style.css", "js/app.js"} {
+		t.Run(sourceKey, func(t *testing.T) {
+			asset, ok := assets.bySource[sourceKey]
+			if !ok {
+				t.Fatalf("asset %s missing from manifest", sourceKey)
+			}
+			req := httptest.NewRequest(http.MethodGet, asset.url, nil)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d", w.Code, http.StatusOK)
+			}
+			if got := w.Header().Get("Cache-Control"); got != handler.CacheControlHashedStatic {
+				t.Errorf("Cache-Control = %q, want %q", got, handler.CacheControlHashedStatic)
+			}
+			if !bytes.Equal(w.Body.Bytes(), asset.data) {
+				t.Errorf("hashed asset body differs from embedded source")
+			}
+		})
+	}
+
+	expectedPages := map[string][]string{
+		"/":           {"css/style.css", "css/nav.css", "js/lazy-loader.js", "js/app.js"},
+		"/user/12345": {"css/style.css", "css/nav.css", "js/lazy-loader.js", "js/lightbox.js", "js/app.js"},
+		"/random":     {"css/style.css", "css/nav.css", "css/reel-fixes.css", "js/lazy-loader.js", "js/lightbox.js", "js/app.js", "js/reel.js"},
+		"/timeline":   {"css/style.css", "css/nav.css", "css/reel-fixes.css", "js/lazy-loader.js", "js/lightbox.js", "js/app.js"},
+	}
+	for page, expected := range expectedPages {
+		t.Run("page "+page, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, page, nil))
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d", w.Code, http.StatusOK)
+			}
+			body := w.Body.String()
+			for _, sourceKey := range expected {
+				asset, ok := assets.bySource[sourceKey]
+				if !ok {
+					t.Fatalf("asset %s missing from manifest", sourceKey)
+				}
+				if !strings.Contains(body, asset.url) {
+					t.Errorf("page does not reference hashed asset %s", asset.url)
+				}
+				if strings.Contains(body, `"/`+sourceKey+`"`) {
+					t.Errorf("page still references unversioned asset %s", sourceKey)
+				}
+			}
+		})
+	}
+}
+
+func TestInvalidHashedAssetIsNotCached(t *testing.T) {
+	h := newTestHTTPHandler(t)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/css/style.00000000.css", nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want %d", w.Code, http.StatusNotFound)
+	}
+	if got := w.Header().Get("Cache-Control"); got != handler.CacheControlNoStore {
+		t.Errorf("Cache-Control = %q, want %q", got, handler.CacheControlNoStore)
 	}
 }
 

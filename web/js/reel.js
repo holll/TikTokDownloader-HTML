@@ -147,7 +147,7 @@
       if (result.error) {
         reelErrored = true;
         showStatus(
-          '加载失败：' + ((result.error && result.error.message) || '网络错误'),
+          '加载失败。' + listErrorMessage(result.error),
           { error: true, retry: true }
         );
         return;
@@ -300,15 +300,48 @@
 
     var video = document.createElement('video');
     video.className = 'reel-video';
-    video.dataset.src = videoMedia.url || '';
+    video.dataset.reelSrc = videoMedia.url || '';
     video.muted = reelMuted;
     video.playsInline = true;
     video.setAttribute('playsinline', '');
     video.setAttribute('webkit-playsinline', '');
     video.loop = true;
-    video.preload = 'auto';
+    video.preload = 'metadata';
 
+    var status = document.createElement('div');
+    status.className = 'reel-media-status';
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-live', 'polite');
+    status.textContent = '正在加载视频…';
+
+    var playback = document.createElement('button');
+    playback.type = 'button';
+    playback.className = 'reel-playback-btn';
+    playback.textContent = '点按播放';
+    playback.setAttribute('aria-label', '播放视频');
+    playback.hidden = true;
+    playback.addEventListener('click', function () {
+      var current = slide.querySelector('video.reel-video');
+      if (current && !current.paused) { current.pause(); } else { playSlideVideo(slide); }
+    });
+    video.addEventListener('loadstart', function () { setVideoStatus(slide, '正在加载视频…', true); });
+    video.addEventListener('waiting', function () { setVideoStatus(slide, '正在缓冲…', true); });
+    video.addEventListener('stalled', function () { setVideoStatus(slide, '网络较慢，正在缓冲…', true); });
+    video.addEventListener('loadeddata', function () { setVideoStatus(slide, '', false); });
+    video.addEventListener('canplay', function () { setVideoStatus(slide, '', false); });
+    video.addEventListener('playing', function () {
+      setVideoStatus(slide, '', false);
+      var btn = slide.querySelector('.reel-playback-btn');
+      if (btn && slide === activeSlide) { btn.hidden = true; }
+    });
+    video.addEventListener('pause', function () {
+      var btn = slide.querySelector('.reel-playback-btn');
+      if (btn && slide === activeSlide && !video.ended) { btn.textContent = '点按播放'; btn.setAttribute('aria-label', '播放视频'); btn.hidden = false; }
+    });
+    video.addEventListener('error', function () { showPlaybackFallback(slide, true); });
     slide.appendChild(video);
+    slide.appendChild(status);
+    slide.appendChild(playback);
     slide.dataset.type = 'video';
   }
 
@@ -326,8 +359,8 @@
       item.className = 'reel-img-item';
 
       var img = document.createElement('img');
-      img.dataset.src = m.url || '';
-      img.alt = '';
+      img.dataset.reelSrc = m.url || '';
+      img.alt = '作品图片';
 
       item.appendChild(img);
       track.appendChild(item);
@@ -348,23 +381,76 @@
   function buildDots(count) {
     var wrap = document.createElement('div');
     wrap.className = 'reel-dots';
+    wrap.setAttribute('role', 'group');
+    wrap.setAttribute('aria-label', '第 1 张，共 ' + count + ' 张');
     for (var i = 0; i < count; i++) {
       var dot = document.createElement('div');
       dot.className = 'reel-dot' + (i === 0 ? ' active' : '');
+      dot.setAttribute('aria-hidden', 'true');
       wrap.appendChild(dot);
     }
     return wrap;
   }
 
-  // 图集横向滚动时同步点指示器
+  // 图集横向滚动时同步点指示器，并把一次手势限制为一张。
   function bindDotSync(track, dots) {
-    track.addEventListener('scroll', function () {
-      var idx = Math.round(track.scrollLeft / track.clientWidth);
-      var allDots = dots.querySelectorAll('.reel-dot');
-      for (var i = 0; i < allDots.length; i++) {
-        allDots[i].classList.toggle('active', i === idx);
-      }
+    var touchStart = null;
+    var horizontal = false;
+    var startScroll = 0;
+    var allDots = dots.querySelectorAll('.reel-dot');
+    var lastIndex = -1;
+    var rafId = 0;
+
+    function syncDotsNow() {
+      rafId = 0;
+      var idx = Math.max(0, Math.min(
+        allDots.length - 1,
+        Math.round(track.scrollLeft / Math.max(track.clientWidth, 1))
+      ));
+      if (idx === lastIndex) return;
+      lastIndex = idx;
+      for (var i = 0; i < allDots.length; i++) allDots[i].classList.toggle('active', i === idx);
+      dots.setAttribute('aria-label', '第 ' + (idx + 1) + ' 张，共 ' + allDots.length + ' 张');
+    }
+
+    function scheduleSync() {
+      if (rafId) return;
+      rafId = requestAnimationFrame(syncDotsNow);
+    }
+
+    track.addEventListener('scroll', scheduleSync, { passive: true });
+    track.addEventListener('touchstart', function (e) {
+      if (e.touches.length !== 1) return;
+      touchStart = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+      startScroll = track.scrollLeft;
+      horizontal = false;
     }, { passive: true });
+    track.addEventListener('touchmove', function (e) {
+      if (!touchStart || e.touches.length !== 1) return;
+      var dx = e.touches[0].clientX - touchStart.x;
+      var dy = e.touches[0].clientY - touchStart.y;
+      if (!horizontal && Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+      if (!horizontal) horizontal = Math.abs(dx) > Math.abs(dy) * 1.15;
+      if (!horizontal) return;
+      if (e.cancelable) e.preventDefault();
+      var maxScroll = Math.max(0, track.scrollWidth - track.clientWidth);
+      track.scrollLeft = Math.max(0, Math.min(maxScroll, startScroll - dx));
+    }, { passive: false });
+    track.addEventListener('touchend', function (e) {
+      if (!touchStart) return;
+      var dx = e.changedTouches[0].clientX - touchStart.x;
+      if (horizontal) {
+        if (e.cancelable) e.preventDefault();
+        var current = Math.round(startScroll / Math.max(track.clientWidth, 1));
+        var direction = Math.abs(dx) > 30 ? (dx < 0 ? 1 : -1) : 0;
+        var target = Math.max(0, Math.min(allDots.length - 1, current + direction));
+        track.scrollLeft = target * track.clientWidth;
+        scheduleSync();
+      }
+      touchStart = null;
+      horizontal = false;
+    }, { passive: false });
+    track.addEventListener('touchcancel', function () { touchStart = null; horizontal = false; });
   }
 
   // ── 媒体按邻近窗口分配/释放 src ────────────────────────────────
@@ -373,7 +459,7 @@
 
     var video = slide.querySelector('video.reel-video');
     if (video) {
-      var videoSrc = video.getAttribute('data-src');
+      var videoSrc = video.getAttribute('data-reel-src');
       if (videoSrc && video.getAttribute('src') !== videoSrc) {
         video.muted = reelMuted;
         video.setAttribute('src', videoSrc);
@@ -381,9 +467,9 @@
       return;
     }
 
-    var imgs = slide.querySelectorAll('img[data-src]');
+    var imgs = slide.querySelectorAll('img[data-reel-src]');
     for (var i = 0; i < imgs.length; i++) {
-      var imgSrc = imgs[i].getAttribute('data-src');
+      var imgSrc = imgs[i].getAttribute('data-reel-src');
       if (imgSrc && imgs[i].getAttribute('src') !== imgSrc) {
         imgs[i].setAttribute('src', imgSrc);
       }
@@ -393,6 +479,8 @@
   function releaseSlideMedia(slide) {
     if (!slide) return;
 
+    var playback = slide.querySelector('.reel-playback-btn');
+    if (playback) playback.hidden = true;
     var videos = slide.querySelectorAll('video');
     for (var i = 0; i < videos.length; i++) {
       if (!videos[i].paused) videos[i].pause();
@@ -402,7 +490,7 @@
       }
     }
 
-    var imgs = slide.querySelectorAll('img[data-src]');
+    var imgs = slide.querySelectorAll('img[data-reel-src]');
     for (var j = 0; j < imgs.length; j++) {
       if (imgs[j].hasAttribute('src')) imgs[j].removeAttribute('src');
     }
@@ -439,6 +527,13 @@
 
       if (!entering) return;
 
+      if (activeSlide && activeSlide !== entering.target) {
+        var playback = activeSlide.querySelector('.reel-playback-btn');
+        if (playback) {
+          if (document.activeElement === playback) closeBtn.focus({ preventScroll: true });
+          playback.hidden = true;
+        }
+      }
       activeSlide = entering.target;
       pauseAllVideos();
       updateMediaWindow();
@@ -492,13 +587,44 @@
     }
   }
 
+  function setVideoStatus(slide, message, visible) {
+    var status = slide && slide.querySelector('.reel-media-status');
+    if (!status) return;
+    status.textContent = message || '';
+    status.hidden = !visible;
+  }
+
+  function showPlaybackFallback(slide, retry) {
+    if (!overlay.open || slide !== activeSlide) return;
+    var btn = slide.querySelector('.reel-playback-btn');
+    if (!btn) return;
+    btn.textContent = retry ? '无法播放，重试' : '点按播放';
+    btn.setAttribute('aria-label', retry ? '重试播放视频' : '播放视频');
+    btn.hidden = false;
+    setVideoStatus(slide, retry ? '视频暂时无法播放' : '点击按钮开始播放', true);
+  }
+
   function playSlideVideo(slide) {
-    if (!slide) return;
+    if (!slide || slide !== activeSlide) return;
     var video = slide.querySelector('video.reel-video');
     if (!video) return;
+    if (video.error) video.load();
     video.muted = reelMuted;
+    if (video.readyState < 2) setVideoStatus(slide, '正在加载视频…', true);
     var playing = video.play();
-    if (playing && playing.catch) playing.catch(function () {});
+    if (playing && playing.then) {
+      playing.then(function () {
+        var btn = slide.querySelector('.reel-playback-btn');
+        if (btn) {
+          if (document.activeElement === btn) closeBtn.focus({ preventScroll: true });
+          btn.hidden = true;
+        }
+        setVideoStatus(slide, '', false);
+      }).catch(function (err) {
+        if (err && err.name === 'AbortError') return;
+        showPlaybackFallback(slide, !err || err.name !== 'NotAllowedError');
+      });
+    }
   }
 
   // ── DOM 就绪后绑定按钮 ─────────────────────────────────────────

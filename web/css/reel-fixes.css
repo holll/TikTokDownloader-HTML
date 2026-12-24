@@ -1,12 +1,15 @@
 /* Reel 全屏层改为原生 <dialog> 后的补齐样式 */
 #reel-overlay {
   width: 100%;
-  height: 100%;
+  height: 100vh;
+  height: 100dvh;
   max-width: none;
   max-height: none;
   margin: 0;
   padding: 0;
   border: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
   color: #fff;
 }
 
@@ -42,16 +45,28 @@
   color: rgba(255, 255, 255, 0.9);
 }
 
-.reel-retry-btn {
+.reel-retry-btn,
+.reel-playback-btn {
+  min-block-size: 44px;
+  min-inline-size: 44px;
   padding: 8px 20px;
   border: 1px solid rgba(255, 255, 255, 0.4);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.12);
+  background: #222;
   color: #fff;
   font-size: 14px;
   cursor: pointer;
 }
 
-.reel-retry-btn:hover {
-  background: rgba(255, 255, 255, 0.2);
+.reel-playback-btn {
+  position: absolute;
+  z-index: 4;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+}
+.reel-retry-btn:focus-visible,
+.reel-playback-btn:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 2px;
 }

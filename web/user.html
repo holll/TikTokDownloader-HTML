@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<meta name="viewport" content="width=device-width,initial-scale=1.0,viewport-fit=cover">
 <title>抖音作品存档</title>
 <link rel="stylesheet" href="/css/style.css">
 <link rel="stylesheet" href="/css/nav.css">
@@ -19,8 +19,15 @@
     <div class="uid" id="user-uid"></div>
     <div class="stats" id="user-stats"></div>
     <a class="back-link" href="/">← 返回总索引</a>
+    <div class="archive-actions">
+      <button type="button" class="archive-action" id="order-trigger" aria-pressed="false" onclick="toggleOrder()">最早优先</button>
+      <button type="button" class="archive-action" id="date-trigger" onclick="toggleDatePanel()" aria-expanded="false" aria-controls="date-panel" hidden>按月份跳转</button>
+    </div>
+    <div class="date-panel" id="date-panel" hidden inert></div>
   </div>
+  <p class="list-status" id="list-status" role="status">正在加载作品…</p>
   <div class="container" id="posts-container"></div>
+  <p class="list-status" id="list-tail-status" role="status"></p>
   <div id="sentinel" style="height:1px"></div>
 </main>
 
@@ -33,13 +40,8 @@
   </div>
   <button type="button" class="lightbox-nav lightbox-next" id="lb-next" aria-label="下一张" onclick="lbNavigate(1)">&#8250;</button>
   <div class="lightbox-counter" id="lb-counter"></div>
-  <div class="lightbox-zoom-hint">滚轮缩放 · 拖拽移动 · ← → 切换 · ESC关闭</div>
+  <div class="lightbox-zoom-hint"><span class="lightbox-desktop-hint">滚轮缩放 · 拖拽移动 · 方向键切换</span><span class="lightbox-touch-hint">双指缩放 · 未放大时左右滑动切换</span></div>
 </div>
-
-<div class="date-backdrop" id="date-backdrop" onclick="toggleDatePanel()"></div>
-<button type="button" class="order-trigger" id="order-trigger" onclick="toggleOrder()" title="切换排序" aria-label="切换排序">⏬</button>
-<button type="button" class="date-trigger" id="date-trigger" style="display:none" onclick="toggleDatePanel()" title="按月份跳转" aria-label="按月份跳转" aria-expanded="false" aria-controls="date-panel">📅</button>
-<div class="date-panel" id="date-panel" hidden inert></div>
 
 <script src="/js/lazy-loader.js"></script>
 <script src="/js/lightbox.js"></script>

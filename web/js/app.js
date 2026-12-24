@@ -1,7 +1,11 @@
 // ── API helpers ────────────────────────────────────────────────
 async function fetchJSON(url, options) {
   const res = await fetch(url, options);
-  if (!res.ok) throw new Error('HTTP ' + res.status);
+  if (!res.ok) {
+    var error = new Error('HTTP ' + res.status);
+    error.status = res.status;
+    throw error;
+  }
   return res.json();
 }
 
@@ -12,11 +16,28 @@ function escapeHTML(s) {
 }
 
 // ── Retry block + pagination helpers ──────────────────────────
+function setListStatus(message, container, append) {
+  var status = document.getElementById('list-status');
+  var tail = document.getElementById('list-tail-status');
+  if (status) status.textContent = append ? '' : message;
+  if (tail) tail.textContent = append ? message : '';
+  if (container) container.setAttribute('aria-busy', message ? 'true' : 'false');
+}
+
+function listErrorMessage(err) {
+  if (err instanceof TypeError) return '请检查网络连接后重试。';
+  if (err && err.status === 404) return '找不到请求的内容，请返回总索引确认。';
+  return '暂时无法加载，请稍后重试。';
+}
+
 function makeRetryBlock(err, retryFn) {
   var wrap = document.createElement('div');
   wrap.className = 'empty-state';
-  var message = err && err.message ? err.message : '请求失败';
-  wrap.innerHTML = '<h2>加载失败</h2><p>' + escapeHTML(message) + '</p>';
+  var alert = document.createElement('div');
+  alert.setAttribute('role', 'alert');
+  alert.innerHTML = '<h2>加载失败</h2><p>' + listErrorMessage(err) + '</p>';
+  wrap.appendChild(alert);
+  console.warn('List request failed:', err);
   var btn = document.createElement('button');
   btn.type = 'button';
   btn.className = 'retry-btn';
@@ -51,7 +72,7 @@ function makeAbortController() {
 
 // ── Hashtag highlighting ─────────────────────────────────────
 function highlightHashtags(text) {
-  if (!text) return '<span style="color:#bbb">(no description)</span>';
+  if (!text) return '<span class="no-description">（无描述）</span>';
   let out = text
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -71,6 +92,23 @@ function mediaGridClass(count) {
   return 'cols-4';
 }
 
+function mediaRatioStyle(media) {
+  if (!media) return '';
+  var width = Number(media.width || media.video_width || 0);
+  var height = Number(media.height || media.video_height || 0);
+  var ratio = Number(media.aspect_ratio || media.ratio || 0);
+  if (!(ratio > 0) && width > 0 && height > 0) ratio = width / height;
+  if (!(ratio > 0) || ratio < 0.2 || ratio > 5) return '';
+  return ' style="--media-ratio:' + Math.round(ratio * 10000) / 10000 + '"';
+}
+
+function mediaDimensionAttrs(media) {
+  var width = Number(media && (media.width || media.video_width) || 0);
+  var height = Number(media && (media.height || media.video_height) || 0);
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1) return '';
+  return ' width="' + width + '" height="' + height + '"';
+}
+
 function renderMediaGrid(media) {
   if (!media.length) return '';
 
@@ -86,13 +124,15 @@ function renderMediaGrid(media) {
     var escSrc = src.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
     var escJSON = lbJSON.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
 
+    var ratioStyle = mediaRatioStyle(m);
+    var dimensions = mediaDimensionAttrs(m);
     if (m.type === 'video') {
-      items += '<div class="media-item"><video data-src="' + escSrc + '" controls playsinline webkit-playsinline preload="metadata"></video></div>';
+      items += '<div class="media-item"' + ratioStyle + '><video data-src="' + escSrc + '" loading="lazy" controls playsinline webkit-playsinline preload="metadata"' + dimensions + '></video></div>';
     } else {
       var thumbLabel = '查看图片 ' + (i + 1) + '/' + media.length;
-      items += '<button type="button" class="media-item" data-group="' + escJSON + '" data-idx="' + i +
+      items += '<button type="button" class="media-item"' + ratioStyle + ' data-group="' + escJSON + '" data-idx="' + i +
         '" aria-label="' + thumbLabel + '" onclick="lbOpen(this); event.stopPropagation();">' +
-        '<img data-src="' + escSrc + '" loading="lazy" alt=""></button>';
+        '<img data-src="' + escSrc + '" loading="lazy" decoding="async" alt=""></button>';
     }
   });
 
@@ -126,7 +166,7 @@ function renderFeedPostCard(post) {
   var gridHTML = renderMediaGrid(post.media);
 
   return '<div class="post-card">' +
-    '<div class="post-header">' +
+    '<div class="post-header post-header--feed">' +
       '<a class="post-user" href="/user/' + encodeURIComponent(uid) + '">@' + nickname + '</a>' +
       '<div class="post-meta-row">' +
         '<span class="post-time">' + time + '</span>' +
@@ -145,6 +185,8 @@ function renderFeedPostCard(post) {
 async function loadUsers() {
   var grid = document.getElementById('user-grid');
   var meta = document.getElementById('index-meta');
+  grid.textContent = '';
+  setListStatus('正在加载用户…', grid);
   try {
     var users = await fetchJSON('/api/users');
     if (!Array.isArray(users)) users = [];
@@ -155,12 +197,12 @@ async function loadUsers() {
       grid.innerHTML = '<div class="empty-state"><h2>暂无存档</h2><p>未找到任何用户</p></div>';
       return;
     }
-    renderUserCards(users);
-    // 索引页头像懒加载
-    initLazyLoad();
+    filterUsers();
   } catch (err) {
     grid.innerHTML = '';
     grid.appendChild(makeRetryBlock(err, loadUsers));
+  } finally {
+    setListStatus('', grid);
   }
 }
 
@@ -168,7 +210,7 @@ function renderUserCards(users) {
   var grid = document.getElementById('user-grid');
   grid.innerHTML = users.map(function (u) {
     var thumbHTML = u.first_thumb
-      ? '<img data-src="' + u.first_thumb.replace(/&/g, '&amp;').replace(/"/g, '&quot;') + '" loading="lazy" alt="">'
+      ? '<img data-src="' + u.first_thumb.replace(/&/g, '&amp;').replace(/"/g, '&quot;') + '" loading="lazy" decoding="async" alt="">'
       : escapeHTML((u.nickname || '?')[0]);
     return '<a class="user-card" href="/user/' + encodeURIComponent(u.uid) + '">' +
       '<div class="avatar">' + thumbHTML + '</div>' +
@@ -185,12 +227,20 @@ function filterUsers() {
   var all = window._allUsers;
   if (!Array.isArray(all)) return;
   var input = document.getElementById('search-input');
-  var f = (input && input.value ? input.value : '').toLowerCase();
-  renderUserCards(all.filter(function (u) {
+  var f = (input && input.value ? input.value : '').trim().toLowerCase();
+  var matches = all.filter(function (u) {
     var nickname = (u.nickname || '').toLowerCase();
     var uid = u.uid == null ? '' : String(u.uid).toLowerCase();
     return nickname.indexOf(f) !== -1 || uid.indexOf(f) !== -1;
-  }));
+  });
+  if (!all.length) return;
+  document.getElementById('index-meta').textContent = f
+    ? '找到 ' + matches.length + ' 位用户' : '共 ' + all.length + ' 位用户';
+  if (!matches.length) {
+    document.getElementById('user-grid').innerHTML = '<div class="empty-state"><h2>没有匹配的用户</h2><p>试试其他昵称或 UID</p></div>';
+    return;
+  }
+  renderUserCards(matches);
   // 搜索重新渲染后重新启动懒加载
   initLazyLoad();
 }
@@ -222,8 +272,7 @@ function toggleOrder() {
   waterfall.orderAsc = !waterfall.orderAsc;
   var btn = document.getElementById('order-trigger');
   if (btn) {
-    btn.textContent = waterfall.orderAsc ? '\u23EB' : '\u23EC';
-    btn.title = waterfall.orderAsc ? '最新在前' : '最早在前';
+    btn.setAttribute('aria-pressed', String(waterfall.orderAsc));
   }
   // Reload from scratch
   loadUserPosts();
@@ -279,9 +328,9 @@ async function loadUserPostsFrom(offset) {
   cancelDateIndex();
   dateIndexItems = [];
   var dateTrigger = document.getElementById('date-trigger');
-  if (dateTrigger) dateTrigger.style.display = 'none';
   closePanel(false);
-  if (container) container.innerHTML = '';
+  if (dateTrigger) dateTrigger.hidden = true;
+  setListStatus('正在加载作品…', container);
 
   try {
     var data = await fetchJSON(
@@ -291,6 +340,7 @@ async function loadUserPostsFrom(offset) {
     );
     if (generation !== waterfall.generation) return;
 
+    setListStatus('', container);
     waterfall.hasMore = data.has_more;
     waterfall.total = data.total;
 
@@ -330,14 +380,14 @@ async function loadUserPostsFrom(offset) {
   } catch (err) {
     if (generation !== waterfall.generation) return;
     waterfall.loading = false;
+    setListStatus('', container);
     if (err && err.name === 'AbortError') return;
     restoreDateFocus = false;
     pauseWaterfallObserver();
     if (container) {
-      container.innerHTML = '';
-      container.appendChild(makeRetryBlock(err, function () {
-        loadUserPostsFrom(offset || 0);
-      }));
+      var retry = makeRetryBlock(err, function () { loadUserPostsFrom(offset || 0); });
+      container.insertBefore(retry, container.firstChild);
+      waterfall.errorEl = retry;
     }
   }
 }
@@ -380,6 +430,8 @@ function appendUserPosts() {
   waterfall.controller = controller;
   waterfall.loading = true;
   clearWaterfallError();
+  var container = document.getElementById('posts-container');
+  setListStatus('正在加载更多作品…', container, true);
 
   var url = '/api/users/' + encodeURIComponent(waterfall.uid) +
     '?offset=' + waterfall.offset + '&limit=' + waterfall.limit + orderParam();
@@ -389,7 +441,7 @@ function appendUserPosts() {
       if (generation !== waterfall.generation) return;
       var posts = data && Array.isArray(data.posts) ? data.posts : [];
       waterfall.hasMore = data.has_more;
-      var container = document.getElementById('posts-container');
+      setListStatus('', container);
       if (container) {
         container.insertAdjacentHTML('beforeend', posts.map(renderPostCard).join(''));
       }
@@ -409,6 +461,7 @@ function appendUserPosts() {
     .catch(function (err) {
       if (generation !== waterfall.generation) return;
       waterfall.loading = false;
+      setListStatus('', container);
       if (err && err.name === 'AbortError') return;
       pauseWaterfallObserver();
       showWaterfallAppendError(err);
@@ -458,7 +511,7 @@ async function loadDateIndex(uid) {
     // Show trigger button
     var trigger = document.getElementById('date-trigger');
     if (trigger) {
-      trigger.style.display = '';
+      trigger.hidden = false;
       if (restoreDateFocus && trigger.getClientRects().length) {
         restoreDateFocus = false;
         try { trigger.focus(); } catch (e) {}
@@ -515,16 +568,12 @@ function renderDatePanel(monthGroups) {
 
 function setDatePanelVisibility(open) {
   var panel = document.getElementById('date-panel');
-  var backdrop = document.getElementById('date-backdrop');
   var trigger = document.getElementById('date-trigger');
   if (!panel) return;
   datePanelOpen = open;
-  panel.classList.toggle('active', open);
   panel.hidden = !open;
   panel.inert = !open;
-  if (backdrop) backdrop.classList.toggle('active', open);
   if (trigger) {
-    trigger.classList.toggle('active', open);
     trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
   }
 }
@@ -548,7 +597,7 @@ function closePanel(restoreFocus) {
   var trigger = document.getElementById('date-trigger');
   setDatePanelVisibility(false);
   if (restoreFocus === false) return;
-  if (trigger && trigger.style.display !== 'none' && !trigger.hidden) {
+  if (trigger && !trigger.hidden) {
     try { trigger.focus(); } catch (e) {}
   } else {
     // 月份跳转后触发按钮会短暂隐藏，待日期索引重新加载后再归还焦点
@@ -619,7 +668,7 @@ async function loadFeed(apiPath, extraQuery) {
   feed.loading = true;
   clearFeedError();
   var container = document.getElementById('posts-container');
-  if (container) container.innerHTML = '';
+  setListStatus('正在加载作品…', container);
 
   var qs = '?limit=' + feed.limit + (extraQuery || '');
   if (apiPath === '/api/timeline') qs += '&offset=0';
@@ -627,6 +676,7 @@ async function loadFeed(apiPath, extraQuery) {
   try {
     var data = await fetchJSON(apiPath + qs, { signal: controller ? controller.signal : undefined });
     if (generation !== feed.generation) return;
+    setListStatus('', container);
     feed.hasMore = data.has_more;
     feed.total = data.total;
     feed.offset = data.posts ? data.posts.length : 0;
@@ -658,6 +708,7 @@ async function loadFeed(apiPath, extraQuery) {
   } catch (err) {
     if (generation !== feed.generation) return;
     feed.loading = false;
+    setListStatus('', container);
     if (err && err.name === 'AbortError') return;
     pauseFeedObserver();
     if (container) {
@@ -715,6 +766,8 @@ function appendFeedPosts() {
   feed.controller = controller;
   feed.loading = true;
   clearFeedError();
+  var container = document.getElementById('posts-container');
+  setListStatus('正在加载更多作品…', container, true);
 
   var qs;
   if (feed.apiPath === '/api/random') {
@@ -730,7 +783,7 @@ function appendFeedPosts() {
       if (generation !== feed.generation) return;
       var posts = data && Array.isArray(data.posts) ? data.posts : [];
       feed.hasMore = data.has_more;
-      var container = document.getElementById('posts-container');
+      setListStatus('', container);
       if (container) {
         container.insertAdjacentHTML('beforeend', posts.map(renderFeedPostCard).join(''));
       }
@@ -750,6 +803,7 @@ function appendFeedPosts() {
     .catch(function (err) {
       if (generation !== feed.generation) return;
       feed.loading = false;
+      setListStatus('', container);
       if (err && err.name === 'AbortError') return;
       pauseFeedObserver();
       showFeedAppendError(err);

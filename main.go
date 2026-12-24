@@ -57,6 +57,7 @@ func resolvePort(cliPort string) string {
 func buildRouter(volumeDir string) *gin.Engine {
 	r := gin.Default()
 	r.HandleMethodNotAllowed = true
+	assets := buildAssetManifest()
 	// Do not trust X-Forwarded-* headers from arbitrary clients. If the app is
 	// placed behind a reverse proxy, only expose it on a trusted network or
 	// behind an authenticating proxy.
@@ -95,10 +96,10 @@ func buildRouter(volumeDir string) *gin.Engine {
 	r.GET("/media/:uid/:file", handler.ServeMedia)
 	r.HEAD("/media/:uid/:file", handler.ServeMedia)
 
-	// SPA pages - from embedded FS. URLs are not content-hashed, so HTML gets a
-	// short public TTL rather than immutable caching.
+	// SPA pages - from embedded FS. HTML is short-lived because it contains
+	// the current content-hashed asset URLs.
 	r.GET("/", func(c *gin.Context) {
-		data, err := fs.ReadFile(webFS, "web/index.html")
+		data, err := renderEmbeddedPage("index.html", assets)
 		if err != nil {
 			c.Status(http.StatusNotFound)
 			return
@@ -107,7 +108,7 @@ func buildRouter(volumeDir string) *gin.Engine {
 		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
 	})
 	r.GET("/user/:uid", func(c *gin.Context) {
-		data, err := fs.ReadFile(webFS, "web/user.html")
+		data, err := renderEmbeddedPage("user.html", assets)
 		if err != nil {
 			c.Status(http.StatusNotFound)
 			return
@@ -116,7 +117,7 @@ func buildRouter(volumeDir string) *gin.Engine {
 		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
 	})
 	r.GET("/random", func(c *gin.Context) {
-		data, err := fs.ReadFile(webFS, "web/random.html")
+		data, err := renderEmbeddedPage("random.html", assets)
 		if err != nil {
 			c.Status(http.StatusNotFound)
 			return
@@ -125,7 +126,7 @@ func buildRouter(volumeDir string) *gin.Engine {
 		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
 	})
 	r.GET("/timeline", func(c *gin.Context) {
-		data, err := fs.ReadFile(webFS, "web/timeline.html")
+		data, err := renderEmbeddedPage("timeline.html", assets)
 		if err != nil {
 			c.Status(http.StatusNotFound)
 			return
@@ -134,8 +135,9 @@ func buildRouter(volumeDir string) *gin.Engine {
 		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
 	})
 
-	// Static assets - from embedded FS. Asset paths are not content-hashed, so
-	// keep a conservative public TTL and never cache failures.
+	// Static assets - from embedded FS. Hashed URLs are immutable; legacy
+	// unversioned URLs remain available with the conservative cache policy for
+	// old clients and bookmarked pages.
 	r.GET("/favicon.png", func(c *gin.Context) {
 		data, err := fs.ReadFile(webFS, "web/favicon.png")
 		if err != nil {
@@ -145,26 +147,27 @@ func buildRouter(volumeDir string) *gin.Engine {
 		c.Header("Cache-Control", handler.CacheControlStatic)
 		c.Data(http.StatusOK, "image/png", data)
 	})
-	r.GET("/css/*filepath", func(c *gin.Context) {
+	serveAsset := func(c *gin.Context, dir string) {
 		subPath := strings.TrimPrefix(c.Param("filepath"), "/")
-		data, err := fs.ReadFile(webFS, "web/css/"+subPath)
-		if err != nil {
-			c.Status(http.StatusNotFound)
-			return
+		sourceKey := dir + "/" + subPath
+		asset, hashed := assets.byHashed[sourceKey]
+		if !hashed {
+			var ok bool
+			asset, ok = assets.bySource[sourceKey]
+			if !ok {
+				c.Status(http.StatusNotFound)
+				return
+			}
 		}
-		c.Header("Cache-Control", handler.CacheControlStatic)
-		c.Data(http.StatusOK, "text/css; charset=utf-8", data)
-	})
-	r.GET("/js/*filepath", func(c *gin.Context) {
-		subPath := strings.TrimPrefix(c.Param("filepath"), "/")
-		data, err := fs.ReadFile(webFS, "web/js/"+subPath)
-		if err != nil {
-			c.Status(http.StatusNotFound)
-			return
+		if hashed {
+			c.Header("Cache-Control", handler.CacheControlHashedStatic)
+		} else {
+			c.Header("Cache-Control", handler.CacheControlStatic)
 		}
-		c.Header("Cache-Control", handler.CacheControlStatic)
-		c.Data(http.StatusOK, "application/javascript; charset=utf-8", data)
-	})
+		c.Data(http.StatusOK, asset.contentType, asset.data)
+	}
+	r.GET("/css/*filepath", func(c *gin.Context) { serveAsset(c, "css") })
+	r.GET("/js/*filepath", func(c *gin.Context) { serveAsset(c, "js") })
 
 	return r
 }
