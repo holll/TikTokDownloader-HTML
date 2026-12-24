@@ -76,7 +76,7 @@ func buildRouter(volumeDir string) *gin.Engine {
 	// a shared CDN cannot serve stale or user-specific data by default.
 	r.POST("/api/sync", func(c *gin.Context) {
 		log.Println("[api] 收到手动同步请求...")
-		if err := sync.FullScan(volumeDir); err != nil {
+		if err := sync.FullScanContext(c.Request.Context(), volumeDir); err != nil {
 			c.Header("Cache-Control", handler.CacheControlNoStore)
 			if errors.Is(err, sync.ErrBusy) {
 				log.Printf("[api] 手动同步被拒绝: %v", err)

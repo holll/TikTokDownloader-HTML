@@ -400,3 +400,95 @@ func TestLegacySchemaMigrationAPIsAndServeMedia(t *testing.T) {
 		t.Fatalf("legacy media body = %q, want %q", w.Body.String(), content)
 	}
 }
+
+func TestServeMediaSharedFilenameScopedToRegisteredUID(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	root := t.TempDir()
+	mediaRoot := filepath.Join(root, "media")
+	if err := os.MkdirAll(mediaRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Init(filepath.Join(root, "shared-name.db")); err != nil {
+		t.Fatalf("db.Init: %v", err)
+	}
+	t.Cleanup(db.Close)
+	oldRoot := VolumeDir
+	VolumeDir = mediaRoot
+	t.Cleanup(func() { VolumeDir = oldRoot })
+
+	// Three users have a file with the same name on disk; only 100 and 200
+	// have it registered in media. 300's file must stay unreachable.
+	const filename = "2026-05-20 14.30.00-图集-同名-样例.png"
+	users := []struct {
+		uid, dir, body string
+		registered     bool
+	}{
+		{"100", "UID100_甲_发布作品", "body-100", true},
+		{"200", "UID200_乙_发布作品", "body-200", true},
+		{"300", "UID300_丙_发布作品", "body-300-secret", false},
+	}
+	for _, u := range users {
+		dirPath := filepath.Join(mediaRoot, u.dir)
+		if err := os.MkdirAll(dirPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dirPath, filename), []byte(u.body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tx, err := db.DB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range users {
+		if err := db.ReplaceUser(tx, u.uid, "同一文件名", u.dir, "/legacy/does/not/exist"); err != nil {
+			t.Fatal(err)
+		}
+		if !u.registered {
+			continue
+		}
+		postID, err := db.InsertPost(tx, u.uid, &models.Post{
+			AwemeID:           "shared-" + u.uid,
+			CreateTime:        "2026-05-20T14:30:00",
+			CreateTimeDisplay: "2026-05-20 14:30:00",
+			MediaType:         "image",
+			MediaTypeCN:       "图集",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.InsertMedia(tx, postID, &models.Media{
+			Type: "image", Filename: filename, Part: 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	r := gin.New()
+	r.GET("/media/:uid/:file", ServeMedia)
+	r.HEAD("/media/:uid/:file", ServeMedia)
+	for _, u := range users {
+		req := httptest.NewRequest(http.MethodGet, "/media/"+u.uid+"/"+url.PathEscape(filename), nil)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if u.registered {
+			if w.Code != http.StatusOK || w.Body.String() != u.body {
+				t.Fatalf("uid %s status=%d body=%q, want 200 %q", u.uid, w.Code, w.Body.String(), u.body)
+			}
+			if got := w.Header().Get("Cache-Control"); got != CacheControlMedia {
+				t.Errorf("uid %s Cache-Control = %q, want %q", u.uid, got, CacheControlMedia)
+			}
+			continue
+		}
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("unregistered uid %s status=%d, want 404", u.uid, w.Code)
+		}
+		if got := w.Header().Get("Cache-Control"); got != CacheControlNoStore {
+			t.Errorf("unregistered uid %s Cache-Control = %q, want %q", u.uid, got, CacheControlNoStore)
+		}
+	}
+}

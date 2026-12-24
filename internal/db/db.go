@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"net/url"
 	"path/filepath"
 	"runtime"
@@ -57,11 +58,15 @@ func Init(dbPath string) error {
 		_ = DB.Close()
 	}
 	DB = d
+	// Cached results belong to a specific database handle; a new handle must
+	// never serve entries computed from the previous one.
+	InvalidateReadCache()
 	return nil
 }
 
 // Close shuts down the database connection.
 func Close() {
+	InvalidateReadCache()
 	if DB != nil {
 		_ = DB.Close()
 		DB = nil
@@ -208,8 +213,31 @@ func migrateTx(ctx context.Context, d *sql.DB) error {
 
 	CREATE INDEX IF NOT EXISTS idx_posts_uid          ON posts(uid);
 	CREATE INDEX IF NOT EXISTS idx_posts_time         ON posts(uid, create_time DESC);
+	CREATE INDEX IF NOT EXISTS idx_posts_uid_created_id ON posts(uid, create_time DESC, id DESC);
 	CREATE INDEX IF NOT EXISTS idx_posts_create_time  ON posts(create_time DESC);
+	-- The timeline orders cross-user posts by (create_time, id). A single
+	-- create_time index still needs a temp B-tree to break equal-timestamp
+	-- ties, so keep the full ORDER BY key in one composite index.
+	CREATE INDEX IF NOT EXISTS idx_posts_create_time_id
+		ON posts(create_time DESC, id DESC);
+	-- Date-index groups a user's posts by the YYYY-MM-DD prefix. The covering
+	-- expression index keeps GROUP BY in index order (no temp B-tree for the
+	-- grouping and no table read), but it still has to visit one index entry
+	-- per post of the user: it does not materialize per-day counts.
+	CREATE INDEX IF NOT EXISTS idx_posts_uid_date
+		ON posts(uid, substr(create_time, 1, 10));
 	CREATE INDEX IF NOT EXISTS idx_media_post_id      ON media(post_id);
+	-- Media lookup is always by (filename, owner uid): the filename must be
+	-- the leading column so a request touches only matching rows, and post_id
+	-- lets the index cover the join back to posts without reading media's
+	-- table rows. Reversing the columns (post_id, filename) would rebuild the
+	-- old "walk every media row of every post owned by uid" scan.
+	CREATE INDEX IF NOT EXISTS idx_media_filename_post_id
+		ON media(filename, post_id);
+	-- Partial index for ListUsers' latest-image lookup: only image media rows,
+	-- ordered for the per-post (part, id) tie-break without a temp sort.
+	CREATE INDEX IF NOT EXISTS idx_media_image
+		ON media(post_id, part, id) WHERE type = 'image';
 
 	CREATE TABLE IF NOT EXISTS sync_log (
 		id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -381,42 +409,48 @@ func fetchMedia(ctx context.Context, tx *sql.Tx, postIDs []int64, add func(postI
 
 // ── Query helpers ─────────────────────────────────────────────
 
+// listUsersQuery returns one row per user with the post count and the first
+// image filename. The two correlated scalar subqueries are deliberate:
+//
+//   - The count is a covering index lookup on posts(uid).
+//   - The thumbnail walk uses idx_posts_uid_created_id to visit a user's posts
+//     newest-first and idx_media_image (a partial index on image media only)
+//     to find the first image with the required part/id ordering. No global
+//     ROW_NUMBER() window over all image media is materialized or sorted.
+//
+// The ordering mirrors the former window query exactly: newest post by
+// create_time then id, then smallest media part then id. Users are ordered by
+// nickname then uid.
+const listUsersQuery = `
+	SELECT
+		u.uid,
+		u.nickname,
+		(SELECT COUNT(*) FROM posts p WHERE p.uid = u.uid) AS post_count,
+		(SELECT m.filename
+		 FROM posts p2
+		 JOIN media m ON m.post_id = p2.id
+		 WHERE p2.uid = u.uid AND m.type = 'image'
+		 ORDER BY p2.create_time DESC, p2.id DESC, m.part ASC, m.id ASC
+		 LIMIT 1) AS first_thumb
+	FROM users u
+	ORDER BY u.nickname, u.uid
+	`
+
 // ListUsers returns all users with post counts and first thumbnails.
-// Uses a single joined subquery with ROW_NUMBER() to avoid N+1 per-user lookups.
+// The query relies on per-user index lookups instead of a global window scan.
 func ListUsers() ([]models.UserSummary, error) {
 	return ListUsersContext(context.Background())
 }
 
 // ListUsersContext is the context-aware variant of ListUsers.
 func ListUsersContext(ctx context.Context) ([]models.UserSummary, error) {
-	const query = `
-	SELECT
-		u.uid,
-		u.nickname,
-		COUNT(p.id) AS post_count,
-		t.first_thumb
-	FROM users u
-	LEFT JOIN posts p ON p.uid = u.uid
-	LEFT JOIN (
-		SELECT uid, filename AS first_thumb
-		FROM (
-			SELECT p2.uid, m.filename,
-				ROW_NUMBER() OVER (
-					PARTITION BY p2.uid
-					ORDER BY p2.create_time DESC, p2.id DESC, m.part ASC, m.id ASC
-				) AS rn
-			FROM posts p2
-			JOIN media m ON m.post_id = p2.id
-			WHERE m.type = 'image'
-		)
-		WHERE rn = 1
-	) t ON t.uid = u.uid
-	GROUP BY u.uid
-	ORDER BY u.nickname, u.uid
-	`
+	return readThroughCache(ctx, readCacheKeyListUsers(), loadListUsersContext)
+}
+
+func loadListUsersContext(ctx context.Context) ([]models.UserSummary, error) {
 	var out []models.UserSummary
 	err := withReadTx(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, query)
+		rows, err := tx.QueryContext(ctx, listUsersQuery)
 		if err != nil {
 			return err
 		}
@@ -443,18 +477,38 @@ func GetUserPosts(uid string, offset, limit int, orderAsc bool) (nickname string
 	return GetUserPostsContext(context.Background(), uid, offset, limit, orderAsc)
 }
 
+// userPostsReadResult is the cached value for GetUserPostsContext. It is
+// stored as JSON bytes, so each caller decodes its own copy.
+type userPostsReadResult struct {
+	Nickname string
+	Posts    []models.Post
+	Total    int
+}
+
 // GetUserPostsContext is the context-aware variant of GetUserPosts.
 func GetUserPostsContext(ctx context.Context, uid string, offset, limit int, orderAsc bool) (nickname string, posts []models.Post, total int, err error) {
 	if err := validatePagination(offset, limit); err != nil {
 		return "", nil, 0, err
 	}
+	result, err := readThroughCache(ctx, readCacheKeyUserPosts(uid, offset, limit, orderAsc), func(ctx context.Context) (userPostsReadResult, error) {
+		return loadUserPostsContext(ctx, uid, offset, limit, orderAsc)
+	})
+	if err != nil {
+		return "", nil, 0, err
+	}
+	return result.Nickname, result.Posts, result.Total, nil
+}
 
+func loadUserPostsContext(ctx context.Context, uid string, offset, limit int, orderAsc bool) (userPostsReadResult, error) {
+	var nickname string
+	var posts []models.Post
+	var total int
 	orderDir := "DESC"
 	if orderAsc {
 		orderDir = "ASC"
 	}
 
-	err = withReadTx(ctx, func(tx *sql.Tx) error {
+	err := withReadTx(ctx, func(tx *sql.Tx) error {
 		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM posts WHERE uid = ?", uid).Scan(&total); err != nil {
 			return err
 		}
@@ -523,9 +577,9 @@ func GetUserPostsContext(ctx context.Context, uid string, offset, limit int, ord
 		return nil
 	})
 	if err != nil {
-		return "", nil, 0, err
+		return userPostsReadResult{}, err
 	}
-	return nickname, posts, total, nil
+	return userPostsReadResult{Nickname: nickname, Posts: posts, Total: total}, nil
 }
 
 // ── Cross-user query helpers ──────────────────────────────────
@@ -625,23 +679,44 @@ func GetTimelinePosts(offset, limit int) ([]models.Post, int, error) {
 	return GetTimelinePostsContext(context.Background(), offset, limit)
 }
 
+// timelinePostsQuery is the FROM/ORDER BY suffix used by fetchPostsCore for the
+// cross-user timeline. Every returned row must join a users row (visibility),
+// and the (create_time DESC, id DESC) order matches idx_posts_create_time_id so
+// LIMIT/OFFSET paging needs no tie-break sort.
+const timelinePostsQuery = `FROM posts p
+	JOIN users u ON u.uid = p.uid
+	ORDER BY p.create_time DESC, p.id DESC
+	LIMIT ? OFFSET ?`
+
 // GetTimelinePostsContext is the context-aware variant of GetTimelinePosts.
 func GetTimelinePostsContext(ctx context.Context, offset, limit int) ([]models.Post, int, error) {
 	if err := validatePagination(offset, limit); err != nil {
 		return nil, 0, err
 	}
+	result, err := readThroughCache(ctx, readCacheKeyTimeline(offset, limit), func(ctx context.Context) (timelineReadResult, error) {
+		return loadTimelinePostsContext(ctx, offset, limit)
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	return result.Posts, result.Total, nil
+}
 
+// timelineReadResult is the cached value for GetTimelinePostsContext. It is
+// stored as JSON bytes, so each caller decodes its own copy.
+type timelineReadResult struct {
+	Posts []models.Post
+	Total int
+}
+
+func loadTimelinePostsContext(ctx context.Context, offset, limit int) (timelineReadResult, error) {
 	var total int
 	var posts []models.Post
 	err := withReadTx(ctx, func(tx *sql.Tx) error {
 		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM posts").Scan(&total); err != nil {
 			return err
 		}
-		query := `FROM posts p
-			JOIN users u ON u.uid = p.uid
-			ORDER BY p.create_time DESC, p.id DESC
-			LIMIT ? OFFSET ?`
-		metas, err := fetchPostsCore(ctx, tx, query, limit, offset)
+		metas, err := fetchPostsCore(ctx, tx, timelinePostsQuery, limit, offset)
 		if err != nil {
 			return err
 		}
@@ -649,9 +724,228 @@ func GetTimelinePostsContext(ctx context.Context, offset, limit int) ([]models.P
 		return err
 	})
 	if err != nil {
-		return nil, 0, err
+		return timelineReadResult{}, err
 	}
-	return posts, total, nil
+	return timelineReadResult{Posts: posts, Total: total}, nil
+}
+
+// ── Random sampling ──────────────────────────────────────────
+//
+// GET /api/random must not assign a random value to every post and sort the
+// whole table. Every step runs inside the same read transaction:
+//   - COUNT(*) is a standalone statement so SQLite can use its normal count
+//     path instead of blocking it with MIN/MAX aggregates.
+//   - MIN(id)/MAX(id) are independent scalar subqueries that resolve through
+//     the integer primary key.
+//   - Dense id ranges use bounded batch rejection sampling: draw uniform
+//     candidate ids, look them up through the JOIN that defines visibility,
+//     discard duplicates/orphans, and stop when need distinct rows exist.
+//   - Sparse ranges, a large requested fraction, or an exhausted rejection
+//     budget discard any partial rejection sample and use single-pass
+//     reservoir sampling over JOIN-visible ids. That is O(N) time and
+//     O(need) memory, uniform over posts rather than id gaps, and never uses
+//     a contiguous id window.
+//
+// The selected rows are then batch-fetched, shuffled, and passed through the
+// existing media enrichment path.
+
+type randomSource struct {
+	intN    func(n int) int
+	uint64N func(n uint64) uint64
+	shuffle func(n int, swap func(i, j int))
+}
+
+func defaultRandomSource() randomSource {
+	return randomSource{intN: rand.IntN, uint64N: rand.Uint64N, shuffle: rand.Shuffle}
+}
+
+const (
+	// randomPostsJoin selects the same post/user columns as other feed queries.
+	randomPostsJoin = `FROM posts p JOIN users u ON u.uid = p.uid`
+	// randomVisibleIDsQuery is the single-pass source for reservoir sampling.
+	// The JOIN preserves the old endpoint's visibility rule: posts without a
+	// matching user still count in total but are never returned.
+	randomVisibleIDsQuery = `SELECT p.id FROM posts p JOIN users u ON u.uid = p.uid`
+	randomMinMaxQuery     = `SELECT (SELECT MIN(id) FROM posts), (SELECT MAX(id) FROM posts)`
+
+	// Below this id-range density, random candidate ids are expected to miss
+	// too often; use the one-pass reservoir instead.
+	randomRejectionMinDensity = 0.125
+	// Bound every rejection IN lookup/result fetch.
+	maxRandomRejectionBatch = 256
+)
+
+// randomPostsByIDsQuery builds the batched primary-key lookup used to fetch
+// full post rows for sampled candidate ids.
+func randomPostsByIDsQuery(n int) string {
+	placeholders := strings.Repeat("?,", n)
+	return randomPostsJoin + " WHERE p.id IN (" + placeholders[:len(placeholders)-1] + ")"
+}
+
+// randomIDInRange picks a uniformly random int64 in [minID, maxID]. The
+// unsigned subtraction/addition keeps the full int64 range well defined.
+// ok=false only for the degenerate full 2^64 span.
+func randomIDInRange(minID, maxID int64, rng randomSource) (int64, bool) {
+	span := uint64(maxID) - uint64(minID) + 1
+	if span == 0 {
+		return minID, false
+	}
+	return int64(uint64(minID) + rng.uint64N(span)), true
+}
+
+// fetchPostMetasByIDs loads full post rows (with their user) for the given
+// ids in bounded IN batches. Results may be in any order.
+func fetchPostMetasByIDs(ctx context.Context, tx *sql.Tx, ids []int64) ([]postMeta, error) {
+	const batchSize = 400
+	var out []postMeta
+	for start := 0; start < len(ids); start += batchSize {
+		end := start + batchSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		part := ids[start:end]
+		args := make([]interface{}, len(part))
+		for i, id := range part {
+			args[i] = id
+		}
+		metas, err := fetchPostsCore(ctx, tx, randomPostsByIDsQuery(len(part)), args...)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, metas...)
+	}
+	return out, nil
+}
+
+// sampleRandomByRejection draws uniform primary-key candidates in bounded
+// batches. complete=false means the attempt budget ran out before need
+// distinct visible posts were collected; the caller must discard the partial
+// sample and fall back to reservoir sampling rather than mixing the two.
+func sampleRandomByRejection(ctx context.Context, tx *sql.Tx, minID, maxID int64, need int, rng randomSource) ([]postMeta, bool, error) {
+	// At the density threshold the expected number of draws is 8*need. Keep
+	// headroom while bounding total attempts to O(need).
+	attemptsLeft := need*16 + 64
+	selected := make(map[int64]postMeta, need)
+	out := make([]postMeta, 0, need)
+	for len(out) < need && attemptsLeft > 0 {
+		batch := need - len(out) + 8
+		if batch > maxRandomRejectionBatch {
+			batch = maxRandomRejectionBatch
+		}
+		if batch > attemptsLeft {
+			batch = attemptsLeft
+		}
+		ids := make([]int64, 0, batch)
+		for i := 0; i < batch; i++ {
+			id, ok := randomIDInRange(minID, maxID, rng)
+			if !ok {
+				break
+			}
+			ids = append(ids, id)
+		}
+		attemptsLeft -= len(ids)
+		if len(ids) == 0 {
+			break
+		}
+		metas, err := fetchPostMetasByIDs(ctx, tx, ids)
+		if err != nil {
+			return nil, false, err
+		}
+		byID := make(map[int64]postMeta, len(metas))
+		for _, m := range metas {
+			byID[m.PostID] = m
+		}
+		// Walk candidates in draw order so stopping at need preserves uniform
+		// sampling without replacement; fetch results themselves are unordered.
+		for _, id := range ids {
+			if len(out) >= need {
+				break
+			}
+			m, ok := byID[id]
+			if !ok {
+				continue // orphan post (no matching user)
+			}
+			if _, dup := selected[id]; dup {
+				continue
+			}
+			selected[id] = m
+			out = append(out, m)
+		}
+	}
+	return out, len(out) >= need, nil
+}
+
+// sampleRandomByReservoir enumerates only JOIN-visible post ids in one pass
+// and keeps a uniform reservoir of at most need rows. It is O(N) in visible
+// posts and O(need) memory, independent of id gaps, holes, and orphan posts.
+func sampleRandomByReservoir(ctx context.Context, tx *sql.Tx, need int, rng randomSource) ([]postMeta, error) {
+	if need <= 0 {
+		return nil, nil
+	}
+	rows, err := tx.QueryContext(ctx, randomVisibleIDsQuery)
+	if err != nil {
+		return nil, err
+	}
+	reservoir := make([]int64, 0, need)
+	seen := 0
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		seen++
+		if len(reservoir) < need {
+			reservoir = append(reservoir, id)
+			continue
+		}
+		if j := rng.intN(seen); j < need {
+			reservoir[j] = id
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if len(reservoir) == 0 {
+		return nil, nil
+	}
+	return fetchPostMetasByIDs(ctx, tx, reservoir)
+}
+
+// sampleRandomPostMetas returns a uniform subset of at most need visible rows.
+// Rejection sampling handles normal dense requests; sparse ranges, high
+// requested fractions, or an exhausted rejection budget use reservoir
+// sampling. A partial rejection sample is always discarded before falling
+// back so it cannot bias the final selection.
+func sampleRandomPostMetas(ctx context.Context, tx *sql.Tx, total int, minID, maxID int64, need int, rng randomSource) ([]postMeta, error) {
+	if need <= 0 {
+		return nil, nil
+	}
+	// A large fraction of the table is simpler and cheaper as one O(N)
+	// reservoir pass than as rejection draws over nearly every row.
+	if need*4 >= total {
+		return sampleRandomByReservoir(ctx, tx, need, rng)
+	}
+	span := uint64(maxID) - uint64(minID) + 1
+	density := 0.0
+	if span != 0 {
+		density = float64(total) / float64(span)
+	}
+	if density >= randomRejectionMinDensity {
+		metas, complete, err := sampleRandomByRejection(ctx, tx, minID, maxID, need, rng)
+		if err != nil {
+			return nil, err
+		}
+		if complete {
+			return metas, nil
+		}
+		// Discard the incomplete sample and restart with reservoir sampling.
+	}
+	return sampleRandomByReservoir(ctx, tx, need, rng)
 }
 
 // GetRandomPosts returns a random selection of posts from all users.
@@ -659,8 +953,14 @@ func GetRandomPosts(limit int) ([]models.Post, int, error) {
 	return GetRandomPostsContext(context.Background(), limit)
 }
 
-// GetRandomPostsContext is the context-aware variant of GetRandomPosts.
+// GetRandomPostsContext is the context-aware variant of GetRandomPosts. It
+// keeps the limit/total contract of the old ORDER BY RANDOM() query while
+// sampling inside one read transaction instead of sorting every post.
 func GetRandomPostsContext(ctx context.Context, limit int) ([]models.Post, int, error) {
+	return getRandomPostsContext(ctx, limit, defaultRandomSource())
+}
+
+func getRandomPostsContext(ctx context.Context, limit int, rng randomSource) ([]models.Post, int, error) {
 	if err := validatePagination(0, limit); err != nil {
 		return nil, 0, err
 	}
@@ -668,16 +968,34 @@ func GetRandomPostsContext(ctx context.Context, limit int) ([]models.Post, int, 
 	var total int
 	var posts []models.Post
 	err := withReadTx(ctx, func(tx *sql.Tx) error {
+		// Keep COUNT(*) standalone so SQLite can choose its normal fast count
+		// path, independent of the primary-key min/max seeks below.
 		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM posts").Scan(&total); err != nil {
 			return err
 		}
-		query := `FROM posts p
-			JOIN users u ON u.uid = p.uid
-			ORDER BY RANDOM()
-			LIMIT ?`
-		metas, err := fetchPostsCore(ctx, tx, query, limit)
+		if total == 0 || limit == 0 {
+			return nil
+		}
+		var minID, maxID sql.NullInt64
+		if err := tx.QueryRowContext(ctx, randomMinMaxQuery).Scan(&minID, &maxID); err != nil {
+			return err
+		}
+		if !minID.Valid || !maxID.Valid {
+			return nil
+		}
+		need := limit
+		if need > total {
+			need = total
+		}
+		metas, err := sampleRandomPostMetas(ctx, tx, total, minID.Int64, maxID.Int64, need, rng)
 		if err != nil {
 			return err
+		}
+		rng.shuffle(len(metas), func(i, j int) {
+			metas[i], metas[j] = metas[j], metas[i]
+		})
+		if len(metas) > need {
+			metas = metas[:need]
 		}
 		posts, err = metasToPosts(ctx, tx, metas)
 		return err
@@ -747,14 +1065,11 @@ func GetDateIndex(uid string, orderAsc bool) ([]models.DateIndexItem, error) {
 	return GetDateIndexContext(context.Background(), uid, orderAsc)
 }
 
-// GetDateIndexContext is the context-aware variant of GetDateIndex.
-func GetDateIndexContext(ctx context.Context, uid string, orderAsc bool) ([]models.DateIndexItem, error) {
-	orderDir := "DESC"
-	if orderAsc {
-		orderDir = "ASC"
-	}
-
-	query := `
+// dateIndexQuery builds the per-date count and cumulative offset query.
+// orderDir is "DESC" (newest-first offsets) or "ASC" (oldest-first offsets).
+// The date parsing (substr) and ordering semantics are the public contract.
+func dateIndexQuery(orderDir string) string {
+	return `
 	SELECT
 	  d.date,
 	  d.cnt,
@@ -768,6 +1083,22 @@ func GetDateIndexContext(ctx context.Context, uid string, orderAsc bool) ([]mode
 	  GROUP BY date
 	) d
 	ORDER BY d.date ` + orderDir
+}
+
+// GetDateIndexContext is the context-aware variant of GetDateIndex.
+func GetDateIndexContext(ctx context.Context, uid string, orderAsc bool) ([]models.DateIndexItem, error) {
+	return readThroughCache(ctx, readCacheKeyDateIndex(uid, orderAsc), func(ctx context.Context) ([]models.DateIndexItem, error) {
+		return loadDateIndexContext(ctx, uid, orderAsc)
+	})
+}
+
+func loadDateIndexContext(ctx context.Context, uid string, orderAsc bool) ([]models.DateIndexItem, error) {
+	orderDir := "DESC"
+	if orderAsc {
+		orderDir = "ASC"
+	}
+
+	query := dateIndexQuery(orderDir)
 	var items []models.DateIndexItem
 	err := withReadTx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, query, uid)
@@ -806,18 +1137,25 @@ func GetUserDirPath(uid string) (string, error) {
 	return dirPath, err
 }
 
+// getMediaDirNameQuery looks a filename up through idx_media_filename_post_id
+// first, then verifies that the owning post belongs to the requested uid and
+// that the joined user is that same uid. CROSS JOIN pins that order so the
+// planner cannot fall back to walking every post/media row of a heavy user.
+// Both uid predicates remain mandatory: a filename registered under another
+// user (or an unregistered filename) never resolves.
+const getMediaDirNameQuery = `
+	SELECT u.dir_name
+	FROM media m
+	CROSS JOIN posts p ON p.id = m.post_id
+	CROSS JOIN users u ON u.uid = p.uid
+	WHERE m.filename = ? AND p.uid = ? AND u.uid = ?
+	LIMIT 1`
+
 // GetMediaDirName returns the registered user directory name (dir_name) for a
 // media file that belongs to uid. It returns ok=false when the file is not
 // registered for that uid. The stored legacy dir_path is deliberately unused.
 func GetMediaDirName(ctx context.Context, uid, filename string) (dirName string, ok bool, err error) {
-	query := `
-	SELECT u.dir_name
-	FROM media m
-	JOIN posts p ON p.id = m.post_id
-	JOIN users u ON u.uid = p.uid
-	WHERE p.uid = ? AND u.uid = ? AND m.filename = ?
-	LIMIT 1`
-	err = DB.QueryRowContext(ctx, query, uid, uid, filename).Scan(&dirName)
+	err = DB.QueryRowContext(ctx, getMediaDirNameQuery, filename, uid, uid).Scan(&dirName)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}

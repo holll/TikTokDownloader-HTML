@@ -9,6 +9,7 @@ import (
 	gosync "sync"
 
 	"TikTokDownloader-HTML/internal/db"
+	"TikTokDownloader-HTML/internal/models"
 	"TikTokDownloader-HTML/internal/parser"
 	"TikTokDownloader-HTML/internal/scanner"
 )
@@ -24,10 +25,30 @@ var scanMu gosync.Mutex
 // read failures; production always uses the real parser.
 var collectMediaFiles = parser.CollectMediaFilesChecked
 
+// scanUser is one fully-read and parsed user directory waiting to be written.
+// All filesystem work happens before the write transaction starts, so SQLite's
+// write lock is held only while clearing and inserting rows.
+type scanUser struct {
+	user  scanner.UserInfo
+	posts []models.Post
+}
+
 // FullScan scans the Volume directory, parses all media files,
 // and writes everything into the SQLite database inside a single transaction.
 // Only one scan can run at a time; concurrent callers get ErrBusy.
 func FullScan(volumeDir string) error {
+	return FullScanContext(context.Background(), volumeDir)
+}
+
+// FullScanContext is FullScan with cancellation. Directory scanning and
+// parsing happen before the transaction begins; if the context is canceled
+// before that point the old index is never touched. Once the transaction has
+// started, any error or cancellation rolls it back, so the previous index
+// remains intact and no partial state is left behind.
+func FullScanContext(ctx context.Context, volumeDir string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !scanMu.TryLock() {
 		log.Println("[sync] 已有扫描正在进行，拒绝并发扫描")
 		return ErrBusy
@@ -40,41 +61,63 @@ func FullScan(volumeDir string) error {
 		return err
 	}
 
-	tx, err := db.DB.BeginTx(context.Background(), nil)
+	// Read and parse every directory outside any database transaction. A
+	// failure here returns before any write, leaving the old index untouched.
+	plans := make([]scanUser, 0, len(users))
+	for _, u := range users {
+		if err := ctx.Err(); err != nil {
+			log.Printf("[sync] 扫描已取消，保留旧索引: %v", err)
+			return err
+		}
+		files, err := collectMediaFiles(filepath.Join(volumeDir, u.DirName))
+		if err != nil {
+			log.Printf("[sync] 读取用户目录失败，保留旧索引 uid=%s dir=%q: %v", u.UID, u.DirName, err)
+			return fmt.Errorf("read user directory %q: %w", u.DirName, err)
+		}
+		plans = append(plans, scanUser{user: u, posts: parser.GroupPosts(files)})
+	}
+
+	if err := ctx.Err(); err != nil {
+		log.Printf("[sync] 扫描已取消，保留旧索引: %v", err)
+		return err
+	}
+
+	tx, err := db.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }() // safe no-op after Commit
 
-	if err := db.ClearAll(tx); err != nil {
+	writer, err := db.NewSyncWriter(ctx, tx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = writer.Close() }()
+
+	// Only now, with every directory read and parsed, replace the old index.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := db.ClearAllContext(ctx, tx); err != nil {
 		return err
 	}
 
 	totalPosts := 0
-	for _, u := range users {
-		if err := db.ReplaceUser(tx, u.UID, u.Nickname, u.DirName, u.DirPath); err != nil {
+	for i := range plans {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-
-		files, err := collectMediaFiles(filepath.Join(volumeDir, u.DirName))
-		if err != nil {
-			// Returning before Commit rolls back the transaction, so the
-			// previous index remains intact.
-			log.Printf("[sync] 读取用户目录失败，回滚并保留旧索引 uid=%s dir=%q: %v", u.UID, u.DirName, err)
-			return fmt.Errorf("read user directory %q: %w", u.DirName, err)
+		u := plans[i].user
+		if err := writer.ReplaceUser(ctx, u.UID, u.Nickname, u.DirName, u.DirPath); err != nil {
+			return err
 		}
-		if len(files) == 0 {
-			continue
-		}
-
-		posts := parser.GroupPosts(files)
-		for i := range posts {
-			postID, err := db.InsertPost(tx, u.UID, &posts[i])
+		for j := range plans[i].posts {
+			postID, err := writer.InsertPost(ctx, u.UID, &plans[i].posts[j])
 			if err != nil {
 				return err
 			}
-			for j := range posts[i].Media {
-				if err := db.InsertMedia(tx, postID, &posts[i].Media[j]); err != nil {
+			for k := range plans[i].posts[j].Media {
+				if err := writer.InsertMedia(ctx, postID, &plans[i].posts[j].Media[k]); err != nil {
 					return err
 				}
 			}
@@ -82,13 +125,22 @@ func FullScan(volumeDir string) error {
 		}
 	}
 
-	if err := db.LogSync(tx, len(users), totalPosts); err != nil {
+	if err := writer.LogSync(ctx, len(users), totalPosts); err != nil {
 		return err
 	}
 
+	// A cancellation before Commit must roll back rather than persist a
+	// partially acknowledged sync for a client that is already gone.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+
+	// Only a committed scan publishes a new index. Failed, canceled and
+	// rejected (ErrBusy) scans return above and keep existing cached reads.
+	db.InvalidateReadCache()
 
 	log.Printf("[sync] 完成: %d 位用户, %d 条作品", len(users), totalPosts)
 	return nil
