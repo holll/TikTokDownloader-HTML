@@ -70,9 +70,30 @@ function makeAbortController() {
   return typeof AbortController !== 'undefined' ? new AbortController() : null;
 }
 
+function abortPagerRequest(state) {
+  if (!state || !state.controller) return;
+  try { state.controller.abort(); } catch (e) {}
+  state.controller = null;
+}
+
+function beginPagerRequest(state, reset) {
+  abortPagerRequest(state);
+  state.generation += 1;
+  var request = {
+    generation: state.generation,
+    controller: makeAbortController()
+  };
+  state.controller = request.controller;
+  if (reset) reset();
+  return request;
+}
+
+function isCurrentPagerRequest(state, request) {
+  return !!state && !!request && request.generation === state.generation;
+}
+
 // ── Hashtag highlighting ─────────────────────────────────────
 function highlightHashtags(text) {
-  if (!text) return '<span class="no-description">（无描述）</span>';
   let out = text
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -139,43 +160,32 @@ function renderMediaGrid(media) {
   return '<div class="media-grid ' + mediaGridClass(media.length) + '">' + items + '</div>';
 }
 
-// ── Post card (user page) ─────────────────────────────────────
-function renderPostCard(post) {
+// ── Post card ──────────────────────────────────────────────────
+function renderPostCard(post, options) {
+  options = options || {};
   var time = escapeHTML(post.create_time_display || post.create_time || '');
   var typeLabel = escapeHTML(post.media_type_cn || '');
   var descHTML = highlightHashtags(post.desc);
   var gridHTML = renderMediaGrid(post.media);
-
-  return '<div class="post-card">' +
-    '<div class="post-header">' +
+  var header = options.feed
+    ? '<div class="post-header post-header--feed">' +
+      '<a class="post-user" href="/user/' + encodeURIComponent(post.uid || '') + '">@' +
+      escapeHTML(post.nickname || post.uid || '') + '</a>' +
+      '<div class="post-meta-row">' +
       '<span class="post-time">' + time + '</span>' +
       '<span class="post-type">' + typeLabel + '</span>' +
-    '</div>' +
-    '<div class="post-desc">' + descHTML + '</div>' +
-    gridHTML +
-  '</div>';
+      '</div></div>'
+    : '<div class="post-header">' +
+      '<span class="post-time">' + time + '</span>' +
+      '<span class="post-type">' + typeLabel + '</span>' +
+      '</div>';
+
+  return '<div class="post-card">' + header +
+    '<div class="post-desc">' + descHTML + '</div>' + gridHTML + '</div>';
 }
 
-// ── Post card (feed page) — with user badge ──────────────────
 function renderFeedPostCard(post) {
-  var time = escapeHTML(post.create_time_display || post.create_time || '');
-  var typeLabel = escapeHTML(post.media_type_cn || '');
-  var nickname = escapeHTML(post.nickname || post.uid || '');
-  var uid = post.uid || '';
-  var descHTML = highlightHashtags(post.desc);
-  var gridHTML = renderMediaGrid(post.media);
-
-  return '<div class="post-card">' +
-    '<div class="post-header post-header--feed">' +
-      '<a class="post-user" href="/user/' + encodeURIComponent(uid) + '">@' + nickname + '</a>' +
-      '<div class="post-meta-row">' +
-        '<span class="post-time">' + time + '</span>' +
-        '<span class="post-type">' + typeLabel + '</span>' +
-      '</div>' +
-    '</div>' +
-    '<div class="post-desc">' + descHTML + '</div>' +
-    gridHTML +
-  '</div>';
+  return renderPostCard(post, { feed: true });
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -311,19 +321,14 @@ async function loadUserPostsFrom(offset) {
 
   // 新列表请求：取消旧 observer/请求，递增 generation 使旧响应失效
   pauseWaterfallObserver();
-  if (waterfall.controller) {
-    try { waterfall.controller.abort(); } catch (e) {}
-    waterfall.controller = null;
-  }
-  waterfall.generation += 1;
-  var generation = waterfall.generation;
-  var controller = makeAbortController();
-  waterfall.controller = controller;
+  var request = beginPagerRequest(waterfall, function () {
+    waterfall.uid = uid;
+    waterfall.offset = offset || 0;
+    waterfall.hasMore = true;
+    waterfall.loading = true;
+  });
+  var controller = request.controller;
 
-  waterfall.uid = uid;
-  waterfall.offset = offset || 0;
-  waterfall.hasMore = true;
-  waterfall.loading = true;
   clearWaterfallError();
   cancelDateIndex();
   dateIndexItems = [];
@@ -338,7 +343,7 @@ async function loadUserPostsFrom(offset) {
       '?offset=' + waterfall.offset + '&limit=' + waterfall.limit + orderParam(),
       { signal: controller ? controller.signal : undefined }
     );
-    if (generation !== waterfall.generation) return;
+    if (!isCurrentPagerRequest(waterfall, request)) return;
 
     setListStatus('', container);
     waterfall.hasMore = data.has_more;
@@ -378,7 +383,7 @@ async function loadUserPostsFrom(offset) {
     // 异步加载日期索引，不阻塞瀑布流
     loadDateIndex(uid);
   } catch (err) {
-    if (generation !== waterfall.generation) return;
+    if (!isCurrentPagerRequest(waterfall, request)) return;
     waterfall.loading = false;
     setListStatus('', container);
     if (err && err.name === 'AbortError') return;
@@ -392,17 +397,21 @@ async function loadUserPostsFrom(offset) {
   }
 }
 
-function ensureWaterfallObserver() {
-  if (waterfallObserver) return waterfallObserver;
+function createSentinelObserver(onIntersect) {
   if (!('IntersectionObserver' in window)) return null;
-  waterfallObserver = new IntersectionObserver(function (entries) {
+  return new IntersectionObserver(function (entries) {
     for (var i = 0; i < entries.length; i++) {
       if (entries[i].isIntersecting) {
-        appendUserPosts();
+        onIntersect();
         break;
       }
     }
   });
+}
+
+function ensureWaterfallObserver() {
+  if (waterfallObserver) return waterfallObserver;
+  waterfallObserver = createSentinelObserver(appendUserPosts);
   return waterfallObserver;
 }
 
@@ -415,19 +424,14 @@ function setupWaterfall() {
   if (!sentinel) return;
   var observer = ensureWaterfallObserver();
   if (!observer) return;
-  // 单例：先清掉旧目标，再只观察当前 sentinel
   observer.disconnect();
   observer.observe(sentinel);
 }
 
 function appendUserPosts() {
   if (waterfall.loading || !waterfall.hasMore) return;
-  var generation = waterfall.generation;
-  if (waterfall.controller) {
-    try { waterfall.controller.abort(); } catch (e) {}
-  }
-  var controller = makeAbortController();
-  waterfall.controller = controller;
+  var request = beginPagerRequest(waterfall);
+  var controller = request.controller;
   waterfall.loading = true;
   clearWaterfallError();
   var container = document.getElementById('posts-container');
@@ -438,7 +442,7 @@ function appendUserPosts() {
 
   fetchJSON(url, { signal: controller ? controller.signal : undefined })
     .then(function (data) {
-      if (generation !== waterfall.generation) return;
+      if (!isCurrentPagerRequest(waterfall, request)) return;
       var posts = data && Array.isArray(data.posts) ? data.posts : [];
       waterfall.hasMore = data.has_more;
       setListStatus('', container);
@@ -459,7 +463,7 @@ function appendUserPosts() {
       }
     })
     .catch(function (err) {
-      if (generation !== waterfall.generation) return;
+      if (!isCurrentPagerRequest(waterfall, request)) return;
       waterfall.loading = false;
       setListStatus('', container);
       if (err && err.name === 'AbortError') return;
@@ -653,19 +657,13 @@ function showFeedAppendError(err) {
 // Generic feed initial loader
 async function loadFeed(apiPath, extraQuery) {
   pauseFeedObserver();
-  if (feed.controller) {
-    try { feed.controller.abort(); } catch (e) {}
-    feed.controller = null;
-  }
-  feed.generation += 1;
-  var generation = feed.generation;
-  var controller = makeAbortController();
-  feed.controller = controller;
-
-  feed.apiPath = apiPath;
-  feed.offset = 0;
-  feed.hasMore = true;
-  feed.loading = true;
+  var request = beginPagerRequest(feed, function () {
+    feed.apiPath = apiPath;
+    feed.offset = 0;
+    feed.hasMore = true;
+    feed.loading = true;
+  });
+  var controller = request.controller;
   clearFeedError();
   var container = document.getElementById('posts-container');
   setListStatus('正在加载作品…', container);
@@ -675,7 +673,7 @@ async function loadFeed(apiPath, extraQuery) {
 
   try {
     var data = await fetchJSON(apiPath + qs, { signal: controller ? controller.signal : undefined });
-    if (generation !== feed.generation) return;
+    if (!isCurrentPagerRequest(feed, request)) return;
     setListStatus('', container);
     feed.hasMore = data.has_more;
     feed.total = data.total;
@@ -706,7 +704,7 @@ async function loadFeed(apiPath, extraQuery) {
       removeSentinel();
     }
   } catch (err) {
-    if (generation !== feed.generation) return;
+    if (!isCurrentPagerRequest(feed, request)) return;
     feed.loading = false;
     setListStatus('', container);
     if (err && err.name === 'AbortError') return;
@@ -730,15 +728,7 @@ function loadTimelinePosts() {
 
 function ensureFeedObserver() {
   if (feedObserver) return feedObserver;
-  if (!('IntersectionObserver' in window)) return null;
-  feedObserver = new IntersectionObserver(function (entries) {
-    for (var i = 0; i < entries.length; i++) {
-      if (entries[i].isIntersecting) {
-        appendFeedPosts();
-        break;
-      }
-    }
-  });
+  feedObserver = createSentinelObserver(appendFeedPosts);
   return feedObserver;
 }
 
@@ -751,19 +741,14 @@ function setupFeedWaterfall() {
   if (!sentinel) return;
   var observer = ensureFeedObserver();
   if (!observer) return;
-  // 单例：先清掉旧目标，再只观察当前 sentinel
   observer.disconnect();
   observer.observe(sentinel);
 }
 
 function appendFeedPosts() {
   if (feed.loading || !feed.hasMore) return;
-  var generation = feed.generation;
-  if (feed.controller) {
-    try { feed.controller.abort(); } catch (e) {}
-  }
-  var controller = makeAbortController();
-  feed.controller = controller;
+  var request = beginPagerRequest(feed);
+  var controller = request.controller;
   feed.loading = true;
   clearFeedError();
   var container = document.getElementById('posts-container');
@@ -780,7 +765,7 @@ function appendFeedPosts() {
 
   fetchJSON(feed.apiPath + qs, { signal: controller ? controller.signal : undefined })
     .then(function (data) {
-      if (generation !== feed.generation) return;
+      if (!isCurrentPagerRequest(feed, request)) return;
       var posts = data && Array.isArray(data.posts) ? data.posts : [];
       feed.hasMore = data.has_more;
       setListStatus('', container);
@@ -801,7 +786,7 @@ function appendFeedPosts() {
       }
     })
     .catch(function (err) {
-      if (generation !== feed.generation) return;
+      if (!isCurrentPagerRequest(feed, request)) return;
       feed.loading = false;
       setListStatus('', container);
       if (err && err.name === 'AbortError') return;

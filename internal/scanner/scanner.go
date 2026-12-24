@@ -2,11 +2,13 @@ package scanner
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 // UserInfo holds the minimal information about a scanned user directory.
@@ -17,15 +19,14 @@ type UserInfo struct {
 	DirPath  string // full absolute path to the media directory
 }
 
-// userDirRe matches "UID{id}_{nickname}_发布作品"
-var userDirRe = regexp.MustCompile(`^UID(\d+)_(.*?)_发布作品$`)
-
 // ParseUserDirName parses and validates a user media directory name.
 // It rejects names containing path separators or NUL bytes so that the same
 // rules can be applied to values loaded from the database.
+var userDirRe = regexp.MustCompile(`^UID(\d+)_(.*?)_发布作品$`)
+
 func ParseUserDirName(name string) (uid, nickname string, ok bool) {
 	if name == "" || name == "." || name == ".." ||
-		strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, 0) {
+		strings.ContainsAny(name, `/\\`) || strings.ContainsRune(name, 0) {
 		return "", "", false
 	}
 	m := userDirRe.FindStringSubmatch(name)
@@ -42,22 +43,29 @@ func UserDirMatchesUID(uid, dirName string) bool {
 	return ok && dirUID == uid
 }
 
-// ScanUsers walks volumeDir and returns all matching user directories
-// sorted alphabetically by name. Duplicate UIDs are rejected because the
-// mapping from a UID to a single media directory would be ambiguous.
+// ScanUsers walks volumeDir and returns all matching user directories sorted
+// alphabetically by name. If multiple directories claim one UID, the directory
+// with the newest filesystem modification time wins and a warning is logged.
+// Equal timestamps keep the first alphabetically sorted directory so the
+// choice remains deterministic.
 func ScanUsers(volumeDir string) ([]UserInfo, error) {
+	volumeDir, err := filepath.Abs(volumeDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve volume directory %q: %w", volumeDir, err)
+	}
 	entries, err := os.ReadDir(volumeDir)
 	if err != nil {
 		return nil, err
 	}
 
-	// Sort for deterministic output
+	// Sort for deterministic output and deterministic tie-breaking.
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].Name() < entries[j].Name()
 	})
 
 	var users []UserInfo
-	seenUID := make(map[string]string)
+	seenUID := make(map[string]int)
+	modTimes := make(map[string]time.Time)
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -67,16 +75,39 @@ func ScanUsers(volumeDir string) ([]UserInfo, error) {
 		if !ok {
 			continue
 		}
-		if prev, dup := seenUID[uid]; dup {
-			return nil, fmt.Errorf("duplicate UID %s: directories %q and %q both claim this UID; refusing to overwrite because the user directory mapping is ambiguous", uid, prev, name)
+		info, err := entry.Info()
+		if err != nil {
+			return nil, fmt.Errorf("stat user directory %q: %w", name, err)
 		}
-		seenUID[uid] = name
-		users = append(users, UserInfo{
+		candidateTime := info.ModTime()
+		candidate := UserInfo{
 			UID:      uid,
 			Nickname: nickname,
 			DirName:  name,
 			DirPath:  filepath.Join(volumeDir, name),
-		})
+		}
+		previousIndex, duplicate := seenUID[uid]
+		if !duplicate {
+			seenUID[uid] = len(users)
+			modTimes[uid] = candidateTime
+			users = append(users, candidate)
+			continue
+		}
+
+		previous := users[previousIndex]
+		previousTime := modTimes[uid]
+		if candidateTime.After(previousTime) {
+			users[previousIndex] = candidate
+			modTimes[uid] = candidateTime
+			log.Printf("[scanner] WARN duplicate UID %s: directories %q (%s) and %q (%s); selecting newer directory %q",
+				uid, previous.DirName, previousTime.Format(time.RFC3339), name, candidateTime.Format(time.RFC3339), name)
+		} else {
+			log.Printf("[scanner] WARN duplicate UID %s: directories %q (%s) and %q (%s); keeping newer directory %q",
+				uid, previous.DirName, previousTime.Format(time.RFC3339), name, candidateTime.Format(time.RFC3339), previous.DirName)
+		}
 	}
+	sort.Slice(users, func(i, j int) bool {
+		return users[i].DirName < users[j].DirName
+	})
 	return users, nil
 }

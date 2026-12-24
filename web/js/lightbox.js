@@ -107,6 +107,7 @@
     const item = lbGroup[idx];
     if (!item || !$content) return;
 
+    const direction = idx > lbIndex ? 1 : idx < lbIndex ? -1 : 0;
     releaseMedia();
     lbIndex = idx;
     lbScale = 1; lbX = 0; lbY = 0;
@@ -127,17 +128,9 @@
       status.setAttribute("role", "status");
       status.setAttribute("aria-live", "polite");
       status.textContent = "正在加载视频…";
-      const setStatus = (message, visible) => {
-        status.textContent = message || "";
-        status.hidden = !visible;
-      };
-      video.addEventListener("loadstart", () => setStatus("正在加载视频…", true));
-      video.addEventListener("waiting", () => setStatus("正在缓冲…", true));
-      video.addEventListener("stalled", () => setStatus("网络较慢，正在缓冲…", true));
-      video.addEventListener("loadeddata", () => setStatus("", false));
-      video.addEventListener("canplay", () => setStatus("", false));
-      video.addEventListener("playing", () => setStatus("", false));
-      video.addEventListener("error", () => setStatus("视频加载失败，请重试", true));
+      if (window.MediaRuntime) {
+        MediaRuntime.bindStatus(video, status, function () {});
+      }
       video.src = item.src || "";
       $content.appendChild(video);
       $content.appendChild(status);
@@ -161,6 +154,15 @@
     if ($next) {
       $next.disabled = (idx === lbGroup.length - 1);
       $next.style.display = lbGroup.length > 1 ? "flex" : "none";
+    }
+    if (direction && $content) {
+      $content.classList.remove("lightbox-enter-next", "lightbox-enter-prev");
+      void $content.offsetWidth;
+      $content.classList.add(direction > 0 ? "lightbox-enter-next" : "lightbox-enter-prev");
+      $content.addEventListener("animationend", function onAnimationEnd() {
+        $content.classList.remove("lightbox-enter-next", "lightbox-enter-prev");
+        $content.removeEventListener("animationend", onAnimationEnd);
+      });
     }
   }
 

@@ -58,37 +58,39 @@ func counts(t *testing.T) (users, posts, media int) {
 	return
 }
 
-func TestFullScanDuplicateUIDPreservesOldIndex(t *testing.T) {
+func TestFullScanDuplicateUIDSelectsNewestDirectory(t *testing.T) {
 	volumeDir := setupSyncEnv(t)
 	first := "UID123_甲_发布作品"
 	writeUserDir(t, volumeDir, first, "2026-01-01 00.00.00-图集-甲-图片.png")
+	oldTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(filepath.Join(volumeDir, first), oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := FullScan(volumeDir); err != nil {
 		t.Fatalf("initial FullScan: %v", err)
 	}
-	u, p, m := counts(t)
-	if u != 1 || p != 1 || m != 1 {
-		t.Fatalf("initial counts users=%d posts=%d media=%d", u, p, m)
-	}
 
-	// A second directory claiming the same UID makes the mapping ambiguous.
 	second := "UID123_乙_发布作品"
 	writeUserDir(t, volumeDir, second, "2026-01-02 00.00.00-视频-乙-视频.mp4")
-	err := FullScan(volumeDir)
-	if err == nil || !strings.Contains(err.Error(), "duplicate UID 123") {
-		t.Fatalf("duplicate FullScan error = %v", err)
+	newTime := oldTime.Add(24 * time.Hour)
+	if err := os.Chtimes(filepath.Join(volumeDir, second), newTime, newTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := FullScan(volumeDir); err != nil {
+		t.Fatalf("duplicate FullScan: %v", err)
 	}
 
-	u, p, m = counts(t)
+	u, p, m := counts(t)
 	if u != 1 || p != 1 || m != 1 {
-		t.Fatalf("after duplicate counts users=%d posts=%d media=%d; old index was not preserved", u, p, m)
+		t.Fatalf("after duplicate counts users=%d posts=%d media=%d", u, p, m)
 	}
 	var dirName string
 	if err := db.DB.QueryRow("SELECT dir_name FROM users WHERE uid = '123'").Scan(&dirName); err != nil {
 		t.Fatal(err)
 	}
-	if dirName != first {
-		t.Fatalf("stored dir_name = %q, want original %q", dirName, first)
+	if dirName != second {
+		t.Fatalf("stored dir_name = %q, want newer directory %q", dirName, second)
 	}
 }
 

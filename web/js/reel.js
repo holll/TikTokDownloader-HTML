@@ -18,6 +18,18 @@
   var reelAbort = null;
   var activeSlide = null;
   var statusEl = null;
+  var reelFallbackScroll = null;
+  var reelFallbackRaf = 0;
+  var reelOpener = null;
+  var reelBodyOverflow = '';
+  var viewportResizeTimer = 0;
+  var viewportResizeRaf = 0;
+  var reelGestureBound = false;
+  var reelScrollTimer = 0;
+  var reelScrolling = false;
+  var pendingSlide = null;
+  var reelSettleBound = false;
+  var wasHidden = false;
 
   // ── DOM 引用（页面加载后缓存） ──────────────────────────────────
   var overlay, container, closeBtn, muteBtn;
@@ -29,20 +41,51 @@
     muteBtn   = document.getElementById('reel-mute-btn');
   }
 
-  // ── 入口：打开 Reel ───────────────────────────────────────────
+  function classifySwipe(start, current, threshold) {
+    var dx = current.x - start.x;
+    var dy = current.y - start.y;
+    var limit = threshold || 8;
+    if (Math.abs(dx) < limit && Math.abs(dy) < limit) return null;
+    if (Math.abs(dx) > Math.abs(dy) * 1.15) return 'horizontal';
+    if (Math.abs(dy) > Math.abs(dx) * 1.15) return 'vertical';
+    return null;
+  }
+
+  function supportsNativeDialog() {
+    return !!overlay && typeof overlay.showModal === 'function' && typeof overlay.close === 'function';
+  }
+
+  function isReelOpen() {
+    return !!overlay && (overlay.open === true || overlay.classList.contains('active'));
+  }
+
+  function restoreReelFocus() {
+    if (reelOpener && reelOpener.isConnected) {
+      try { reelOpener.focus({ preventScroll: true }); } catch (err) { try { reelOpener.focus(); } catch (ignored) {} }
+    }
+    reelOpener = null;
+  }
+
   function openReel() {
     if (!overlay) initDOMRefs();
-    if (!overlay || overlay.open) return;
+    if (!overlay || isReelOpen()) return;
 
     // 每次打开都是全新会话：清掉旧 observer/媒体/DOM，并让旧请求失效
     cleanupReel();
     pausePageVideos();
+    reelOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
-    try {
+    if (supportsNativeDialog()) {
       overlay.showModal();
-    } catch (err) {
-      console.error('[reel] open error:', err);
-      return;
+    } else {
+      overlay.setAttribute('role', 'dialog');
+      overlay.setAttribute('aria-modal', 'true');
+      overlay.setAttribute('aria-label', overlay.getAttribute('aria-label') || 'Reel 全屏浏览');
+      overlay.classList.add('active');
+      overlay.setAttribute('open', '');
+      reelBodyOverflow = document.body.style.overflow;
+      document.body.style.overflow = 'hidden';
+      if (closeBtn) closeBtn.focus();
     }
 
     updateMuteBtn();
@@ -53,8 +96,14 @@
   // ── 关闭 Reel ─────────────────────────────────────────────────
   function closeReel() {
     if (!overlay) return;
-    if (overlay.open) overlay.close();
-    else cleanupReel();
+    if (supportsNativeDialog() && overlay.open) overlay.close();
+    else {
+      overlay.removeAttribute('open');
+      overlay.classList.remove('active');
+      document.body.style.overflow = reelBodyOverflow;
+      cleanupReel();
+      restoreReelFocus();
+    }
   }
 
   // 关闭/重开时释放全部资源，并让在途请求老化
@@ -74,6 +123,16 @@
       reelObserver.disconnect();
       reelObserver = null;
     }
+    if (reelFallbackScroll && container) {
+      container.removeEventListener('scroll', reelFallbackScroll);
+      reelFallbackScroll = null;
+    }
+    if (reelFallbackRaf) {
+      cancelAnimationFrame(reelFallbackRaf);
+      reelFallbackRaf = 0;
+    }
+    if (viewportResizeTimer) { clearTimeout(viewportResizeTimer); viewportResizeTimer = 0; }
+    if (viewportResizeRaf) { cancelAnimationFrame(viewportResizeRaf); viewportResizeRaf = 0; }
 
     if (container) {
       var slides = container.querySelectorAll('.reel-slide');
@@ -87,9 +146,10 @@
     }
     statusEl = null;
 
-    if (overlay) overlay.classList.remove('active');
+    if (overlay) { overlay.classList.remove('active'); overlay.removeAttribute('open'); }
     if (closeBtn) closeBtn.classList.remove('reel-visible');
     if (muteBtn) muteBtn.classList.remove('reel-visible');
+    if (!supportsNativeDialog()) document.body.style.overflow = reelBodyOverflow;
   }
 
   // ── 状态占位（加载 / 空 / 可重试错误） ─────────────────────────
@@ -169,11 +229,12 @@
     }
 
     var generation = reelGeneration;
-    var controller = new AbortController();
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
     reelAbort = controller;
     reelLoading = true;
 
-    return fetchJSON('/api/random?limit=' + REEL_LIMIT, { signal: controller.signal })
+    var fetchOptions = controller ? { signal: controller.signal } : undefined;
+    return fetchJSON('/api/random?limit=' + REEL_LIMIT, fetchOptions)
       .then(function (data) {
         if (generation !== reelGeneration) {
           return { posts: [], stale: true };
@@ -214,13 +275,55 @@
     posts.forEach(function (post) {
       var slide = buildSlide(post);
       frag.appendChild(slide);
-      reelObserver.observe(slide);
+      if (reelObserver) reelObserver.observe(slide);
     });
     container.appendChild(frag);
     trimSlides();
+    scheduleFallbackActive();
   }
 
   // 显式 DOM 上限：移除离当前 slide 较远（靠前）的 slide
+  function stabilizeViewportAfterResize() {
+    if (!container || !isReelOpen()) return;
+    if (viewportResizeRaf) cancelAnimationFrame(viewportResizeRaf);
+    viewportResizeRaf = requestAnimationFrame(function () {
+      viewportResizeRaf = 0;
+      var slides = container.querySelectorAll('.reel-slide');
+      var idx = activeSlide ? Array.prototype.indexOf.call(slides, activeSlide) : Math.round(container.scrollTop / Math.max(container.clientHeight, 1));
+      if (idx < 0) idx = 0;
+      var oldSnap = container.style.scrollSnapType;
+      container.style.scrollSnapType = 'none';
+      container.scrollTop = idx * container.clientHeight;
+      requestAnimationFrame(function () {
+        requestAnimationFrame(function () {
+          container.style.scrollSnapType = oldSnap;
+          scheduleFallbackActive();
+        });
+      });
+    });
+  }
+
+  function handleViewportResize() {
+    if (!isReelOpen()) return;
+    if (viewportResizeTimer) clearTimeout(viewportResizeTimer);
+    viewportResizeTimer = setTimeout(function () {
+      viewportResizeTimer = 0;
+      stabilizeViewportAfterResize();
+    }, 120);
+  }
+
+  function handleReelKeydown(e) {
+    if (!isReelOpen() || supportsNativeDialog()) return;
+    if (e.key === 'Escape') { e.preventDefault(); closeReel(); return; }
+    if (e.key !== 'Tab') return;
+    var focusables = Array.prototype.slice.call(overlay.querySelectorAll('button:not([hidden]), [href], [tabindex]:not([tabindex="-1"])'))
+      .filter(function (el) { return el.offsetParent !== null && !el.disabled; });
+    if (!focusables.length) return;
+    var first = focusables[0], last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  }
+
   function trimSlides() {
     if (!container) return;
     var slides = container.querySelectorAll('.reel-slide');
@@ -307,6 +410,8 @@
     video.setAttribute('webkit-playsinline', '');
     video.loop = true;
     video.preload = 'metadata';
+    var poster = videoMedia.poster || videoMedia.poster_url || videoMedia.thumbnail || '';
+    if (poster) video.setAttribute('poster', poster);
 
     var status = document.createElement('div');
     status.className = 'reel-media-status';
@@ -324,11 +429,9 @@
       var current = slide.querySelector('video.reel-video');
       if (current && !current.paused) { current.pause(); } else { playSlideVideo(slide); }
     });
-    video.addEventListener('loadstart', function () { setVideoStatus(slide, '正在加载视频…', true); });
-    video.addEventListener('waiting', function () { setVideoStatus(slide, '正在缓冲…', true); });
-    video.addEventListener('stalled', function () { setVideoStatus(slide, '网络较慢，正在缓冲…', true); });
-    video.addEventListener('loadeddata', function () { setVideoStatus(slide, '', false); });
-    video.addEventListener('canplay', function () { setVideoStatus(slide, '', false); });
+    if (window.MediaRuntime) {
+      MediaRuntime.bindStatus(video, status, function () { showPlaybackFallback(slide, true); }, { waitForFrame: true });
+    }
     video.addEventListener('playing', function () {
       setVideoStatus(slide, '', false);
       var btn = slide.querySelector('.reel-playback-btn');
@@ -338,7 +441,6 @@
       var btn = slide.querySelector('.reel-playback-btn');
       if (btn && slide === activeSlide && !video.ended) { btn.textContent = '点按播放'; btn.setAttribute('aria-label', '播放视频'); btn.hidden = false; }
     });
-    video.addEventListener('error', function () { showPlaybackFallback(slide, true); });
     slide.appendChild(video);
     slide.appendChild(status);
     slide.appendChild(playback);
@@ -392,14 +494,16 @@
     return wrap;
   }
 
-  // 图集横向滚动时同步点指示器，并把一次手势限制为一张。
+  // 图集横向滚动时同步点指示器，并将手势锁定到一个轴向。
   function bindDotSync(track, dots) {
     var touchStart = null;
     var horizontal = false;
+    var vertical = false;
     var startScroll = 0;
     var allDots = dots.querySelectorAll('.reel-dot');
     var lastIndex = -1;
     var rafId = 0;
+    var slide = track.parentElement;
 
     function syncDotsNow() {
       rafId = 0;
@@ -418,60 +522,110 @@
       rafId = requestAnimationFrame(syncDotsNow);
     }
 
+    function scrollToX(left) {
+      try {
+        track.scrollTo({ left: left, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
+      } catch (err) {
+        track.scrollLeft = left;
+      }
+    }
+
+    function moveReelVertically(dy) {
+      if (!container || !slide) return;
+      var slides = container.querySelectorAll('.reel-slide');
+      var index = Array.prototype.indexOf.call(slides, slide);
+      if (index < 0) return;
+      var next = Math.max(0, Math.min(slides.length - 1, index + (dy < 0 ? 1 : -1)));
+      var top = slides[next].offsetTop;
+      try {
+        container.scrollTo({ top: top, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
+      } catch (err) {
+        container.scrollTop = top;
+      }
+    }
+
     track.addEventListener('scroll', scheduleSync, { passive: true });
     track.addEventListener('touchstart', function (e) {
       if (e.touches.length !== 1) return;
       touchStart = { x: e.touches[0].clientX, y: e.touches[0].clientY };
       startScroll = track.scrollLeft;
       horizontal = false;
+      vertical = false;
     }, { passive: true });
     track.addEventListener('touchmove', function (e) {
       if (!touchStart || e.touches.length !== 1) return;
-      var dx = e.touches[0].clientX - touchStart.x;
-      var dy = e.touches[0].clientY - touchStart.y;
-      if (!horizontal && Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
-      if (!horizontal) horizontal = Math.abs(dx) > Math.abs(dy) * 1.15;
-      if (!horizontal) return;
+      var current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+      var axis = (!horizontal && !vertical) ? classifySwipe(touchStart, current) : null;
+      if (!horizontal && !vertical && !axis) return;
+      if (axis === 'horizontal') horizontal = true;
+      if (axis === 'vertical') vertical = true;
+      var dx = current.x - touchStart.x;
       if (e.cancelable) e.preventDefault();
-      var maxScroll = Math.max(0, track.scrollWidth - track.clientWidth);
-      track.scrollLeft = Math.max(0, Math.min(maxScroll, startScroll - dx));
+      e.stopPropagation();
+      if (horizontal) {
+        var maxScroll = Math.max(0, track.scrollWidth - track.clientWidth);
+        track.scrollLeft = Math.max(0, Math.min(maxScroll, startScroll - dx));
+      }
     }, { passive: false });
     track.addEventListener('touchend', function (e) {
       if (!touchStart) return;
       var dx = e.changedTouches[0].clientX - touchStart.x;
+      var dy = e.changedTouches[0].clientY - touchStart.y;
+      if (e.cancelable && (horizontal || vertical)) e.preventDefault();
+      if (horizontal || vertical) e.stopPropagation();
       if (horizontal) {
-        if (e.cancelable) e.preventDefault();
         var current = Math.round(startScroll / Math.max(track.clientWidth, 1));
         var direction = Math.abs(dx) > 30 ? (dx < 0 ? 1 : -1) : 0;
         var target = Math.max(0, Math.min(allDots.length - 1, current + direction));
-        track.scrollLeft = target * track.clientWidth;
+        scrollToX(target * track.clientWidth);
         scheduleSync();
+      } else if (vertical && Math.abs(dy) > 30) {
+        moveReelVertically(dy);
       }
       touchStart = null;
       horizontal = false;
+      vertical = false;
     }, { passive: false });
-    track.addEventListener('touchcancel', function () { touchStart = null; horizontal = false; });
+    track.addEventListener('touchcancel', function () {
+      touchStart = null;
+      horizontal = false;
+      vertical = false;
+    });
   }
 
   // ── 媒体按邻近窗口分配/释放 src ────────────────────────────────
-  function assignSlideMedia(slide) {
+  function assignSlideMedia(slide, distance) {
     if (!slide) return;
+    var priority = distance === 0 ? 'auto' : distance === 1 ? 'auto' : 'metadata';
 
     var video = slide.querySelector('video.reel-video');
     if (video) {
       var videoSrc = video.getAttribute('data-reel-src');
+      video.preload = priority;
       if (videoSrc && video.getAttribute('src') !== videoSrc) {
         video.muted = reelMuted;
         video.setAttribute('src', videoSrc);
+        if (priority === 'auto') video.load();
+      } else if (priority === 'auto' && video.readyState < 3) {
+        video.load();
       }
       return;
     }
 
+    var track = slide.querySelector('.reel-img-track');
     var imgs = slide.querySelectorAll('img[data-reel-src]');
+    var current = track ? Math.round(track.scrollLeft / Math.max(track.clientWidth, 1)) : 0;
     for (var i = 0; i < imgs.length; i++) {
+      var item = imgs[i].parentElement;
+      var itemIndex = item && item.parentElement
+        ? Array.prototype.indexOf.call(item.parentElement.children, item) : i;
+      var shouldKeep = Math.abs(itemIndex - current) <= (distance === 0 ? 1 : 0);
       var imgSrc = imgs[i].getAttribute('data-reel-src');
-      if (imgSrc && imgs[i].getAttribute('src') !== imgSrc) {
+      if (shouldKeep && imgSrc && imgs[i].getAttribute('src') !== imgSrc) {
+        imgs[i].setAttribute('decoding', 'async');
         imgs[i].setAttribute('src', imgSrc);
+      } else if (!shouldKeep && imgs[i].hasAttribute('src')) {
+        imgs[i].removeAttribute('src');
       }
     }
   }
@@ -503,44 +657,198 @@
     if (activeIdx < 0) return;
 
     for (var i = 0; i < slides.length; i++) {
-      if (Math.abs(i - activeIdx) <= 1) assignSlideMedia(slides[i]);
+      var distance = i - activeIdx;
+      if (Math.abs(distance) <= 1) assignSlideMedia(slides[i], distance);
       else releaseSlideMedia(slides[i]);
     }
   }
 
+  function settleReelSlide() {
+    if (!container) return;
+    if (reelScrollTimer) { clearTimeout(reelScrollTimer); reelScrollTimer = 0; }
+    reelScrolling = false;
+    var slide = pendingSlide || fallbackVisibleSlide();
+    pendingSlide = null;
+    if (slide) activateSlide(slide);
+  }
+
+  function markReelScrolling() {
+    if (!container) return;
+    reelScrolling = true;
+    if (reelScrollTimer) clearTimeout(reelScrollTimer);
+    if (!('onscrollend' in container)) {
+      reelScrollTimer = setTimeout(settleReelSlide, 140);
+    }
+  }
+
+  function prewarmSlide(slide) {
+    if (!slide || !container) return;
+    var slides = container.querySelectorAll('.reel-slide');
+    var index = Array.prototype.indexOf.call(slides, slide);
+    var activeIndex = activeSlide ? Array.prototype.indexOf.call(slides, activeSlide) : index;
+    if (index < 0 || activeIndex < 0 || Math.abs(index - activeIndex) > 1) return;
+    assignSlideMedia(slide, index - activeIndex);
+  }
+
+  function bindReelSettleEvents() {
+    if (reelSettleBound || !container) return;
+    reelSettleBound = true;
+    container.addEventListener('scroll', markReelScrolling, { passive: true });
+    if ('onscrollend' in container) container.addEventListener('scrollend', settleReelSlide, { passive: true });
+    if ('onscrollsnapchanging' in container) {
+      container.addEventListener('scrollsnapchanging', function (event) {
+        pendingSlide = event.snapTargetBlock || pendingSlide;
+        prewarmSlide(pendingSlide);
+      }, { passive: true });
+    }
+    if ('onscrollsnapchange' in container) {
+      container.addEventListener('scrollsnapchange', function (event) {
+        pendingSlide = event.snapTargetBlock || pendingSlide;
+        settleReelSlide();
+      }, { passive: true });
+    }
+  }
+
+  function bindVisibilityLifecycle() {
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) {
+        wasHidden = true;
+        pauseAllVideos();
+        return;
+      }
+      if (wasHidden) {
+        wasHidden = false;
+        pendingSlide = activeSlide;
+        settleReelSlide();
+      }
+    });
+  }
+
+  function bindReelGesture() {
+    if (reelGestureBound || !container) return;
+    reelGestureBound = true;
+    var start = null;
+    var vertical = false;
+
+    container.addEventListener('touchstart', function (e) {
+      if (e.touches.length !== 1) return;
+      start = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+      vertical = false;
+    }, { passive: true });
+
+    container.addEventListener('touchmove', function (e) {
+      if (!start || e.touches.length !== 1) return;
+      var current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+      var axis = vertical ? 'vertical' : classifySwipe(start, current);
+      if (!axis) return;
+      if (axis !== 'vertical') return;
+      vertical = true;
+      if (e.cancelable) e.preventDefault();
+      e.stopPropagation();
+    }, { passive: false });
+
+    container.addEventListener('touchend', function (e) {
+      if (!start) return;
+      var dy = e.changedTouches[0].clientY - start.y;
+      if (vertical && Math.abs(dy) > 30) {
+        if (e.cancelable) e.preventDefault();
+        e.stopPropagation();
+        var slides = container.querySelectorAll('.reel-slide');
+        var current = activeSlide ? Array.prototype.indexOf.call(slides, activeSlide) : Math.round(container.scrollTop / Math.max(container.clientHeight, 1));
+        var next = Math.max(0, Math.min(slides.length - 1, current + (dy < 0 ? 1 : -1)));
+        var top = slides[next] ? slides[next].offsetTop : container.scrollTop;
+        try {
+          container.scrollTo({ top: top, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
+        } catch (err) {
+          container.scrollTop = top;
+        }
+      }
+      start = null;
+      vertical = false;
+    }, { passive: false });
+    container.addEventListener('touchcancel', function () { start = null; vertical = false; }, { passive: true });
+  }
+
   // ── IntersectionObserver：进入/离开视口时控制视频 ──────────────
+  function prefersReducedMotion() {
+    return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  }
+
+  function activateSlide(slide) {
+    if (!slide || slide === activeSlide && activeSlide) return;
+    if (activeSlide && activeSlide !== slide) {
+      var playback = activeSlide.querySelector('.reel-playback-btn');
+      if (playback) {
+        if (document.activeElement === playback && closeBtn) closeBtn.focus({ preventScroll: true });
+        playback.hidden = true;
+      }
+    }
+    activeSlide = slide;
+    pauseAllVideos();
+    updateMediaWindow();
+    if (prefersReducedMotion()) showPlaybackFallback(activeSlide, false);
+    else playSlideVideo(activeSlide);
+    maybeLoadMore();
+  }
+
+  function fallbackVisibleSlide() {
+    if (!container) return null;
+    var slides = container.querySelectorAll('.reel-slide');
+    if (!slides.length) return null;
+    var center = container.scrollTop + container.clientHeight / 2;
+    var nearest = slides[0];
+    var distance = Infinity;
+    for (var i = 0; i < slides.length; i++) {
+      var slideCenter = slides[i].offsetTop + slides[i].offsetHeight / 2;
+      var nextDistance = Math.abs(slideCenter - center);
+      if (nextDistance < distance) { distance = nextDistance; nearest = slides[i]; }
+    }
+    return nearest;
+  }
+
+  function scheduleFallbackActive() {
+    if (reelObserver || !container || reelFallbackRaf) return;
+    reelFallbackRaf = requestAnimationFrame(function () {
+      reelFallbackRaf = 0;
+      var slide = fallbackVisibleSlide();
+      if (reelScrolling) {
+        pendingSlide = slide;
+        prewarmSlide(slide);
+      } else {
+        activateSlide(slide);
+      }
+    });
+  }
+
+  function ensureFallbackObserver() {
+    if (reelFallbackScroll || !container) return;
+    reelFallbackScroll = function () { scheduleFallbackActive(); };
+    container.addEventListener('scroll', reelFallbackScroll, { passive: true });
+  }
+
   function ensureObserver() {
-    if (reelObserver) return;
+    if (reelObserver || !container) return;
+    if (typeof IntersectionObserver !== 'function') {
+      ensureFallbackObserver();
+      return;
+    }
     reelObserver = new IntersectionObserver(function (entries) {
       var entering = null;
       entries.forEach(function (entry) {
-        var slide = entry.target;
-        if (entry.isIntersecting) {
-          if (!entering || entry.intersectionRatio >= entering.intersectionRatio) {
-            entering = entry;
-          }
-        } else {
-          var leavingVideo = slide.querySelector('video');
+        if (entry.isIntersecting && (!entering || entry.intersectionRatio >= entering.intersectionRatio)) entering = entry;
+        else if (!entry.isIntersecting) {
+          var leavingVideo = entry.target.querySelector('video');
           if (leavingVideo) leavingVideo.pause();
         }
       });
-
-      if (!entering) return;
-
-      if (activeSlide && activeSlide !== entering.target) {
-        var playback = activeSlide.querySelector('.reel-playback-btn');
-        if (playback) {
-          if (document.activeElement === playback) closeBtn.focus({ preventScroll: true });
-          playback.hidden = true;
+      if (entering) {
+        if (reelScrolling) {
+          pendingSlide = entering.target;
+          prewarmSlide(entering.target);
+        } else {
+          activateSlide(entering.target);
         }
       }
-      activeSlide = entering.target;
-      pauseAllVideos();
-      updateMediaWindow();
-      playSlideVideo(activeSlide);
-
-      // 距底部 3 条时预加载更多
-      maybeLoadMore();
     }, { threshold: 0.6, root: container });
   }
 
@@ -595,7 +903,7 @@
   }
 
   function showPlaybackFallback(slide, retry) {
-    if (!overlay.open || slide !== activeSlide) return;
+    if (!isReelOpen() || slide !== activeSlide) return;
     var btn = slide.querySelector('.reel-playback-btn');
     if (!btn) return;
     btn.textContent = retry ? '无法播放，重试' : '点按播放';
@@ -611,17 +919,26 @@
     if (video.error) video.load();
     video.muted = reelMuted;
     if (video.readyState < 2) setVideoStatus(slide, '正在加载视频…', true);
-    var playing = video.play();
-    if (playing && playing.then) {
+    var generation = reelGeneration;
+    var playing;
+    try {
+      playing = window.MediaRuntime ? MediaRuntime.safePlay(video) : video.play();
+    } catch (err) {
+      showPlaybackFallback(slide, true);
+      return;
+    }
+    if (playing && typeof playing.then === 'function') {
       playing.then(function () {
+        if (generation !== reelGeneration || !isReelOpen() || slide !== activeSlide) return;
         var btn = slide.querySelector('.reel-playback-btn');
         if (btn) {
-          if (document.activeElement === btn) closeBtn.focus({ preventScroll: true });
+          if (document.activeElement === btn && closeBtn) closeBtn.focus({ preventScroll: true });
           btn.hidden = true;
         }
         setVideoStatus(slide, '', false);
       }).catch(function (err) {
         if (err && err.name === 'AbortError') return;
+        if (generation !== reelGeneration || !isReelOpen() || slide !== activeSlide) return;
         showPlaybackFallback(slide, !err || err.name !== 'NotAllowedError');
       });
     }
@@ -630,16 +947,24 @@
   // ── DOM 就绪后绑定按钮 ─────────────────────────────────────────
   document.addEventListener('DOMContentLoaded', function () {
     initDOMRefs();
+    bindReelSettleEvents();
+    bindVisibilityLifecycle();
+    bindReelGesture();
 
     var openBtn = document.getElementById('reel-open-btn');
     if (openBtn) openBtn.addEventListener('click', openReel);
     if (closeBtn) closeBtn.addEventListener('click', closeReel);
     if (muteBtn)  muteBtn.addEventListener('click', toggleMute);
 
+    document.addEventListener('keydown', handleReelKeydown);
+    window.addEventListener('resize', handleViewportResize, { passive: true });
+    window.addEventListener('orientationchange', handleViewportResize, { passive: true });
+    if (window.visualViewport) window.visualViewport.addEventListener('resize', handleViewportResize, { passive: true });
+
     if (overlay) {
       // 原生 dialog 的关闭（含 Esc / 返回手势 / close()）统一在此清理
       overlay.addEventListener('close', function () {
-        if (!overlay.open) cleanupReel();
+        if (!overlay.open) { cleanupReel(); restoreReelFocus(); }
       });
     }
   });

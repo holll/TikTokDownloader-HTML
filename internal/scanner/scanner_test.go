@@ -3,8 +3,9 @@ package scanner
 import (
 	"os"
 	"path/filepath"
-	"strings"
+	"reflect"
 	"testing"
+	"time"
 )
 
 func TestParseUserDirNameRules(t *testing.T) {
@@ -27,15 +28,64 @@ func TestParseUserDirNameRules(t *testing.T) {
 	}
 }
 
-func TestScanUsersRejectsDuplicateUID(t *testing.T) {
+func TestScanUsersKeepsAlphabeticalOrderAfterDuplicateSelection(t *testing.T) {
 	root := t.TempDir()
-	for _, name := range []string{"UID42_甲_发布作品", "UID42_乙_发布作品"} {
+	names := []string{
+		"UID42_A_发布作品",
+		"UID100_B_发布作品",
+		"UID42_Z_发布作品",
+	}
+	for _, name := range names {
 		if err := os.Mkdir(filepath.Join(root, name), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	_, err := ScanUsers(root)
-	if err == nil || !strings.Contains(err.Error(), "duplicate UID 42") {
-		t.Fatalf("ScanUsers error = %v, want duplicate UID error", err)
+	oldTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	newTime := oldTime.Add(time.Hour)
+	if err := os.Chtimes(filepath.Join(root, names[0]), oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(filepath.Join(root, names[2]), newTime, newTime); err != nil {
+		t.Fatal(err)
+	}
+
+	users, err := ScanUsers(root)
+	if err != nil {
+		t.Fatalf("ScanUsers error = %v", err)
+	}
+	got := make([]string, len(users))
+	for i := range users {
+		got[i] = users[i].DirName
+	}
+	want := []string{"UID100_B_发布作品", "UID42_Z_发布作品"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ScanUsers order = %v, want %v", got, want)
+	}
+}
+
+func TestScanUsersSelectsNewestDuplicateUID(t *testing.T) {
+	root := t.TempDir()
+	older := filepath.Join(root, "UID42_甲_发布作品")
+	newer := filepath.Join(root, "UID42_乙_发布作品")
+	for _, name := range []string{older, newer} {
+		if err := os.Mkdir(name, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	newTime := oldTime.Add(2 * time.Hour)
+	if err := os.Chtimes(older, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(newer, newTime, newTime); err != nil {
+		t.Fatal(err)
+	}
+
+	users, err := ScanUsers(root)
+	if err != nil {
+		t.Fatalf("ScanUsers error = %v", err)
+	}
+	if len(users) != 1 || users[0].DirName != filepath.Base(newer) {
+		t.Fatalf("ScanUsers = %#v, want newest directory %q", users, filepath.Base(newer))
 	}
 }

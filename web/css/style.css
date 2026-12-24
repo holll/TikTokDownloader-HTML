@@ -198,6 +198,7 @@ a:hover {
   max-height: 75vh;
   max-height: 75dvh;
   background: #000;
+  touch-action: pan-y;
 }
 
 /* Reserve a stable slot before the browser knows the video dimensions. */
@@ -236,6 +237,7 @@ a:hover {
   left: 0;
   width: 100%;
   height: 100%;
+  height: 100svh;
   height: 100dvh;
   background: rgba(0, 0, 0, 0.9);
   z-index: 1000;
@@ -253,11 +255,14 @@ a:hover {
   display: flex;
 }
 dialog.lightbox {
+  position: fixed;
+  inset: 0;
   border: 0;
   padding: 0;
   max-width: none;
   max-height: none;
   margin: 0;
+  background: rgba(0, 0, 0, 0.94);
   color: inherit;
 }
 dialog.lightbox:modal {
@@ -266,7 +271,7 @@ dialog.lightbox:modal {
 dialog.lightbox::backdrop {
   overflow: hidden;
   overscroll-behavior: contain;
-  background: transparent;
+  background: rgba(0, 0, 0, 0.82);
 }
 
 #lightbox-content {
@@ -276,6 +281,20 @@ dialog.lightbox::backdrop {
   justify-content: center;
   max-width: 100%;
   max-height: 100%;
+}
+#lightbox-content.lightbox-enter-next {
+  animation: lightbox-enter-next 220ms cubic-bezier(.2,.8,.2,1) both;
+}
+#lightbox-content.lightbox-enter-prev {
+  animation: lightbox-enter-prev 220ms cubic-bezier(.2,.8,.2,1) both;
+}
+@keyframes lightbox-enter-next {
+  from { opacity: .25; transform: translateX(18%); }
+  to { opacity: 1; transform: translateX(0); }
+}
+@keyframes lightbox-enter-prev {
+  from { opacity: .25; transform: translateX(-18%); }
+  to { opacity: 1; transform: translateX(0); }
 }
 
 .lightbox-inner {
@@ -315,8 +334,8 @@ dialog.lightbox::backdrop {
 /* Close button */
 .lightbox-close {
   position: absolute;
-  top: max(20px, env(safe-area-inset-top));
-  right: max(20px, env(safe-area-inset-right));
+  top: max(20px, env(safe-area-inset-top, 0px));
+  right: max(20px, env(safe-area-inset-right, 0px));
   width: 44px;
   height: 44px;
   background: rgba(255, 255, 255, 0.1);
@@ -375,7 +394,7 @@ dialog.lightbox::backdrop {
 /* Counter + hint */
 .lightbox-counter {
   position: absolute;
-  top: max(20px, env(safe-area-inset-top));
+  top: max(20px, env(safe-area-inset-top, 0px));
   left: 50%;
   transform: translateX(-50%);
   color: rgba(255, 255, 255, 0.8);
@@ -386,7 +405,7 @@ dialog.lightbox::backdrop {
 
 .lightbox-zoom-hint {
   position: absolute;
-  bottom: max(20px, env(safe-area-inset-bottom));
+  bottom: max(20px, env(safe-area-inset-bottom, 0px));
   left: 50%;
   transform: translateX(-50%);
   font-size: 0.8125rem;
@@ -628,7 +647,7 @@ dialog.lightbox::backdrop {
   inset: 0;
   width: 100%;
   height: 100vh;
-  height: 100dvh;
+  height: 100svh;
   z-index: 600;
   background: #000;
   isolation: isolate;
@@ -648,7 +667,6 @@ dialog.lightbox::backdrop {
   -webkit-overflow-scrolling: touch;
   scrollbar-width: none;
   contain: layout paint style;
-  will-change: scroll-position;
 }
 #reel-container::-webkit-scrollbar {
   display: none;
@@ -658,9 +676,9 @@ dialog.lightbox::backdrop {
 .reel-slide {
   width: 100%;
   height: 100vh;
-  height: 100dvh;
+  height: 100svh;
   scroll-snap-align: start;
-  scroll-snap-stop: normal;
+  scroll-snap-stop: always;
   position: relative;
   overflow: hidden;
   background: #111;
@@ -792,8 +810,7 @@ dialog.lightbox::backdrop {
   display: none;
   align-items: center;
   justify-content: center;
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
+
 }
 #reel-close-btn.reel-visible,
 #reel-mute-btn.reel-visible {
@@ -829,12 +846,13 @@ dialog.lightbox::backdrop {
 
 
 /* Media state feedback stays inside the player without blocking controls. */
-.reel-media-status {
+.reel-media-status,
+.lightbox-media-status {
   position: absolute;
-  z-index: 3;
   left: 50%;
   top: 50%;
   transform: translate(-50%, -50%);
+  z-index: 3;
   max-width: min(80%, 20rem);
   padding: 8px 14px;
   border-radius: 999px;
@@ -844,20 +862,29 @@ dialog.lightbox::backdrop {
   text-align: center;
   pointer-events: none;
 }
-.reel-media-status[hidden] { display: none; }
-.reel-playback-btn[hidden] { display: none; }
-.lightbox-media-status {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
-  z-index: 2;
-  max-width: 80%;
-  padding: 8px 14px;
-  border-radius: 999px;
-  background: rgba(0, 0, 0, 0.72);
-  color: #fff;
-  text-align: center;
-  pointer-events: none;
-}
+.reel-media-status[hidden],
 .lightbox-media-status[hidden] { display: none; }
+.reel-playback-btn[hidden] { display: none; }
+.lightbox-media-status { z-index: 2; max-width: 80%; }
+
+
+@supports (backdrop-filter: blur(4px)) {
+  #reel-close-btn,
+  #reel-mute-btn {
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #reel-container,
+  .reel-img-track {
+    scroll-snap-type: none;
+    scroll-behavior: auto;
+  }
+  .reel-dot,
+  .lightbox img,
+  .lightbox-nav {
+    transition: none;
+  }
+}
