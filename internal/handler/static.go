@@ -63,16 +63,45 @@ func isSingleFilename(name string) bool {
 	return true
 }
 
+// mediaCacheWriter applies the media cache policy to the final HTTP status.
+// Successful responses (200/206/304) become long-lived immutable; errors,
+// including invalid Range (416), stay private/no-store.
+type mediaCacheWriter struct {
+	gin.ResponseWriter
+}
+
+func (w *mediaCacheWriter) setCacheForStatus(code int) {
+	if code >= http.StatusBadRequest {
+		w.Header().Set("Cache-Control", CacheControlNoStore)
+	} else {
+		w.Header().Set("Cache-Control", CacheControlMedia)
+	}
+}
+
+func (w *mediaCacheWriter) WriteHeader(code int) {
+	w.setCacheForStatus(code)
+	// Gin's WriteHeader only records the status; the underlying header is
+	// flushed by Write/WriteHeaderNow. Keep that ordering intact.
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *mediaCacheWriter) Write(p []byte) (int, error) {
+	if !w.ResponseWriter.Written() {
+		w.setCacheForStatus(w.ResponseWriter.Status())
+	}
+	return w.ResponseWriter.Write(p)
+}
+
 // ServeMedia streams a media file that is registered in the database for the
 // requested numeric UID. It never falls back to directory globbing or the
 // legacy dir_path column: the database's dir_name is validated and opened
 // beneath VolumeDir with os.Root, keeping path resolution inside the root.
 func ServeMedia(c *gin.Context) {
 	c.Header("X-Content-Type-Options", "nosniff")
-	// Default all outcomes (including 404/500) to private, no-store so an
-	// intermediary cache cannot retain error responses. Successful media
-	// responses override this with private, no-cache below.
-	c.Header("Cache-Control", "private, no-store")
+	// Default all outcomes (including 404/500/416) to private, no-store so an
+	// intermediary cache cannot retain error responses. Successful ServeContent
+	// responses override this through mediaCacheWriter.
+	c.Header("Cache-Control", CacheControlNoStore)
 	uid := c.Param("uid")
 	filename := c.Param("file")
 
@@ -140,8 +169,9 @@ func ServeMedia(c *gin.Context) {
 		return
 	}
 
-	c.Header("Cache-Control", "private, no-cache")
 	c.Header("Content-Type", mediaContentType(filename))
 	// ServeContent supports Range and HEAD and handles conditional requests.
-	http.ServeContent(c.Writer, c.Request, filename, fi.ModTime(), f)
+	// The wrapper sets public immutable for successful statuses and no-store
+	// for errors such as invalid Range.
+	http.ServeContent(&mediaCacheWriter{ResponseWriter: c.Writer}, c.Request, filename, fi.ModTime(), f)
 }

@@ -51,6 +51,132 @@ func resolvePort(cliPort string) string {
 	return port
 }
 
+// buildRouter registers all routes. Security headers and the default no-store
+// cache policy are applied by newHTTPHandler so they also cover Gin's 404/405
+// and CrossOriginProtection's 403 responses.
+func buildRouter(volumeDir string) *gin.Engine {
+	r := gin.Default()
+	r.HandleMethodNotAllowed = true
+	// Do not trust X-Forwarded-* headers from arbitrary clients. If the app is
+	// placed behind a reverse proxy, only expose it on a trusted network or
+	// behind an authenticating proxy.
+	if err := r.SetTrustedProxies(nil); err != nil {
+		log.Fatalf("禁用 Gin 信任代理失败: %v", err)
+	}
+
+	// API (reads from SQLite). All API handlers set private, no-store on every
+	// success/error path; the outer middleware defaults unknown routes too.
+	r.GET("/api/users", handler.ListUsers)
+	r.GET("/api/users/:uid/date-index", handler.GetDateIndex)
+	r.GET("/api/users/:uid", handler.GetUserPosts)
+	r.GET("/api/random", handler.GetRandomPosts)
+	r.GET("/api/timeline", handler.GetTimelinePosts)
+
+	// Manual re-sync endpoint. Cache-Control is private/no-store everywhere so
+	// a shared CDN cannot serve stale or user-specific data by default.
+	r.POST("/api/sync", func(c *gin.Context) {
+		log.Println("[api] 收到手动同步请求...")
+		if err := sync.FullScan(volumeDir); err != nil {
+			c.Header("Cache-Control", handler.CacheControlNoStore)
+			if errors.Is(err, sync.ErrBusy) {
+				log.Printf("[api] 手动同步被拒绝: %v", err)
+				c.JSON(http.StatusConflict, gin.H{"error": "sync already in progress"})
+				return
+			}
+			log.Printf("[api] 手动同步失败: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "sync failed"})
+			return
+		}
+		c.Header("Cache-Control", handler.CacheControlNoStore)
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	})
+
+	// Media files (served directly from Volume, only when registered in DB)
+	r.GET("/media/:uid/:file", handler.ServeMedia)
+	r.HEAD("/media/:uid/:file", handler.ServeMedia)
+
+	// SPA pages - from embedded FS. URLs are not content-hashed, so HTML gets a
+	// short public TTL rather than immutable caching.
+	r.GET("/", func(c *gin.Context) {
+		data, err := fs.ReadFile(webFS, "web/index.html")
+		if err != nil {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		c.Header("Cache-Control", handler.CacheControlHTML)
+		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
+	})
+	r.GET("/user/:uid", func(c *gin.Context) {
+		data, err := fs.ReadFile(webFS, "web/user.html")
+		if err != nil {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		c.Header("Cache-Control", handler.CacheControlHTML)
+		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
+	})
+	r.GET("/random", func(c *gin.Context) {
+		data, err := fs.ReadFile(webFS, "web/random.html")
+		if err != nil {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		c.Header("Cache-Control", handler.CacheControlHTML)
+		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
+	})
+	r.GET("/timeline", func(c *gin.Context) {
+		data, err := fs.ReadFile(webFS, "web/timeline.html")
+		if err != nil {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		c.Header("Cache-Control", handler.CacheControlHTML)
+		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
+	})
+
+	// Static assets - from embedded FS. Asset paths are not content-hashed, so
+	// keep a conservative public TTL and never cache failures.
+	r.GET("/favicon.png", func(c *gin.Context) {
+		data, err := fs.ReadFile(webFS, "web/favicon.png")
+		if err != nil {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		c.Header("Cache-Control", handler.CacheControlStatic)
+		c.Data(http.StatusOK, "image/png", data)
+	})
+	r.GET("/css/*filepath", func(c *gin.Context) {
+		subPath := strings.TrimPrefix(c.Param("filepath"), "/")
+		data, err := fs.ReadFile(webFS, "web/css/"+subPath)
+		if err != nil {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		c.Header("Cache-Control", handler.CacheControlStatic)
+		c.Data(http.StatusOK, "text/css; charset=utf-8", data)
+	})
+	r.GET("/js/*filepath", func(c *gin.Context) {
+		subPath := strings.TrimPrefix(c.Param("filepath"), "/")
+		data, err := fs.ReadFile(webFS, "web/js/"+subPath)
+		if err != nil {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		c.Header("Cache-Control", handler.CacheControlStatic)
+		c.Data(http.StatusOK, "application/javascript; charset=utf-8", data)
+	})
+
+	return r
+}
+
+// newHTTPHandler wires SecurityHeaders outside CrossOriginProtection so that
+// cross-site POST rejections (including POST /api/sync) also carry the security
+// and no-store headers.
+func newHTTPHandler(volumeDir string) http.Handler {
+	crossOrigin := http.NewCrossOriginProtection()
+	return handler.SecurityHeaders(crossOrigin.Handler(buildRouter(volumeDir)))
+}
+
 func main() {
 	cliVolumeDir := flag.String("volume-dir", "", "Volume directory path (overrides VOLUME_DIR env)")
 	cliPort := flag.String("port", "", "HTTP server port (overrides PORT env)")
@@ -101,115 +227,6 @@ func main() {
 		log.Println("[sync] 定时扫描已禁用")
 	}
 
-	// ── Router ─────────────────────────────────────────────────
-	r := gin.Default()
-	// Do not trust X-Forwarded-* headers from arbitrary clients. If the app is
-	// placed behind a reverse proxy, only expose it on a trusted network or
-	// behind an authenticating proxy.
-	if err := r.SetTrustedProxies(nil); err != nil {
-		log.Fatalf("禁用 Gin 信任代理失败: %v", err)
-	}
-
-	// API (reads from SQLite)
-	r.GET("/api/users", handler.ListUsers)
-	r.GET("/api/users/:uid/date-index", handler.GetDateIndex)
-	r.GET("/api/users/:uid", handler.GetUserPosts)
-	r.GET("/api/random", handler.GetRandomPosts)
-	r.GET("/api/timeline", handler.GetTimelinePosts)
-
-	// Manual re-sync endpoint. Cache-Control is private/no-store everywhere so
-	// a shared CDN cannot serve stale or user-specific data by default.
-	r.POST("/api/sync", func(c *gin.Context) {
-		log.Println("[api] 收到手动同步请求...")
-		if err := sync.FullScan(volumeDir); err != nil {
-			c.Header("Cache-Control", "private, no-store")
-			if errors.Is(err, sync.ErrBusy) {
-				log.Printf("[api] 手动同步被拒绝: %v", err)
-				c.JSON(http.StatusConflict, gin.H{"error": "sync already in progress"})
-				return
-			}
-			log.Printf("[api] 手动同步失败: %v", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "sync failed"})
-			return
-		}
-		c.Header("Cache-Control", "private, no-store")
-		c.JSON(http.StatusOK, gin.H{"status": "ok"})
-	})
-
-	// Media files (served directly from Volume, only when registered in DB)
-	r.GET("/media/:uid/:file", handler.ServeMedia)
-	r.HEAD("/media/:uid/:file", handler.ServeMedia)
-
-	// SPA pages - from embedded FS
-	// private, no-cache: browsers must revalidate each time, but may use 304.
-	r.GET("/", func(c *gin.Context) {
-		data, err := fs.ReadFile(webFS, "web/index.html")
-		if err != nil {
-			c.Status(http.StatusNotFound)
-			return
-		}
-		c.Header("Cache-Control", "private, no-cache")
-		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
-	})
-	r.GET("/user/:uid", func(c *gin.Context) {
-		data, err := fs.ReadFile(webFS, "web/user.html")
-		if err != nil {
-			c.Status(http.StatusNotFound)
-			return
-		}
-		c.Header("Cache-Control", "private, no-cache")
-		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
-	})
-	r.GET("/random", func(c *gin.Context) {
-		data, err := fs.ReadFile(webFS, "web/random.html")
-		if err != nil {
-			c.Status(http.StatusNotFound)
-			return
-		}
-		c.Header("Cache-Control", "private, no-cache")
-		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
-	})
-	r.GET("/timeline", func(c *gin.Context) {
-		data, err := fs.ReadFile(webFS, "web/timeline.html")
-		if err != nil {
-			c.Status(http.StatusNotFound)
-			return
-		}
-		c.Header("Cache-Control", "private, no-cache")
-		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
-	})
-
-	// Static assets - from embedded FS
-	r.GET("/favicon.png", func(c *gin.Context) {
-		data, err := fs.ReadFile(webFS, "web/favicon.png")
-		if err != nil {
-			c.Status(http.StatusNotFound)
-			return
-		}
-		c.Header("Cache-Control", "private, no-cache")
-		c.Data(http.StatusOK, "image/png", data)
-	})
-	r.GET("/css/*filepath", func(c *gin.Context) {
-		subPath := strings.TrimPrefix(c.Param("filepath"), "/")
-		data, err := fs.ReadFile(webFS, "web/css/"+subPath)
-		if err != nil {
-			c.Status(http.StatusNotFound)
-			return
-		}
-		c.Header("Cache-Control", "private, no-cache")
-		c.Data(http.StatusOK, "text/css; charset=utf-8", data)
-	})
-	r.GET("/js/*filepath", func(c *gin.Context) {
-		subPath := strings.TrimPrefix(c.Param("filepath"), "/")
-		data, err := fs.ReadFile(webFS, "web/js/"+subPath)
-		if err != nil {
-			c.Status(http.StatusNotFound)
-			return
-		}
-		c.Header("Cache-Control", "private, no-cache")
-		c.Data(http.StatusOK, "application/javascript; charset=utf-8", data)
-	})
-
 	// ── Start ──────────────────────────────────────────────────
 	host := resolveHost(*cliHost)
 	port := resolvePort(*cliPort)
@@ -223,14 +240,13 @@ func main() {
 	log.Printf("  Web files:  embedded")
 	log.Printf("  DB path:    %s", dbPath)
 
-	// CrossOriginProtection rejects cross-site browser POSTs (CSRF) while
-	// allowing same-origin and non-browser clients. No WriteTimeout is set so
-	// legitimate large media downloads are not cut off; request header/body
-	// reads and idle keep-alives remain bounded.
-	crossOrigin := http.NewCrossOriginProtection()
+	// SecurityHeaders wraps CrossOriginProtection (which rejects cross-site
+	// browser POSTs/Csrf) so even its 403 carries security and no-store headers.
+	// No WriteTimeout is set so legitimate large media downloads are not cut
+	// off; request header/body reads and idle keep-alives remain bounded.
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           crossOrigin.Handler(r),
+		Handler:           newHTTPHandler(volumeDir),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       120 * time.Second,

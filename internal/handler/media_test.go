@@ -108,8 +108,8 @@ func TestServeMediaRegisteredRangeHeadAndHeaders(t *testing.T) {
 	if got := w.Header().Get("X-Content-Type-Options"); got != "nosniff" {
 		t.Errorf("X-Content-Type-Options = %q, want nosniff", got)
 	}
-	if got := w.Header().Get("Cache-Control"); got != "private, no-cache" {
-		t.Errorf("Cache-Control = %q, want private, no-cache", got)
+	if got := w.Header().Get("Cache-Control"); got != CacheControlMedia {
+		t.Errorf("Cache-Control = %q, want %q", got, CacheControlMedia)
 	}
 	if got := w.Header().Get("Content-Type"); got != "image/png" {
 		t.Errorf("Content-Type = %q, want image/png", got)
@@ -160,8 +160,8 @@ func TestServeMediaRejectsUnregisteredMissingAndNonRegular(t *testing.T) {
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("unregistered status = %d, want 404", w.Code)
 	}
-	if got := w.Header().Get("Cache-Control"); got != "private, no-store" {
-		t.Errorf("unregistered 404 Cache-Control = %q, want private, no-store", got)
+	if got := w.Header().Get("Cache-Control"); got != CacheControlNoStore {
+		t.Errorf("unregistered 404 Cache-Control = %q, want %q", got, CacheControlNoStore)
 	}
 
 	// A registered file requested under a different uid must not be served.
@@ -254,8 +254,8 @@ func TestAPIUnknownUserAndPaginationValidation(t *testing.T) {
 		if w.Code != http.StatusOK {
 			t.Fatalf("%s status = %d body=%s", path, w.Code, w.Body.String())
 		}
-		if got := w.Header().Get("Cache-Control"); got != "private, no-store" {
-			t.Errorf("%s Cache-Control = %q, want private, no-store", path, got)
+		if got := w.Header().Get("Cache-Control"); got != CacheControlNoStore {
+			t.Errorf("%s Cache-Control = %q, want %s", path, got, CacheControlNoStore)
 		}
 		if !strings.Contains(w.Body.String(), "[]") {
 			t.Errorf("%s body = %s, want empty array", path, w.Body.String())
@@ -274,7 +274,7 @@ func TestAPIUnknownUserAndPaginationValidation(t *testing.T) {
 		if w.Code != http.StatusBadRequest {
 			t.Errorf("query %q status = %d body=%s, want 400", query, w.Code, w.Body.String())
 		}
-		if got := w.Header().Get("Cache-Control"); got != "private, no-store" {
+		if got := w.Header().Get("Cache-Control"); got != CacheControlNoStore {
 			t.Errorf("query %q Cache-Control = %q", query, got)
 		}
 	}

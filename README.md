@@ -135,6 +135,42 @@ http://localhost:8080/
 
 完整 API 文档见 [`docs/API.md`](docs/API.md)。
 
+## 响应头、缓存与 CDN 预热
+
+服务端对所有响应（含 404/405、跨源拒绝、500）统一设置 `X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`X-Frame-Options: DENY`、`Content-Security-Policy: frame-ancestors 'none'` 与 `Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()`，不返回 `Server` 版本信息。CSP 只限制页面被嵌入，不限制内联脚本/样式。
+
+CDN（如 EdgeOne）**完全遵循源站响应头**；本项目不调用 EdgeOne 管理 API，也无需在 CDN 侧另行配置缓存规则。缓存契约：
+
+| 路径 | 成功响应 `Cache-Control` | 失败/错误响应 |
+|------|--------------------------|---------------|
+| `GET/HEAD /media/:uid/:file` | `public, max-age=31536000, immutable` | `private, no-store`（未登记、非法路径、文件缺失、非法 Range 416 等） |
+| `/`、`/user/:uid`、`/random`、`/timeline` | `public, max-age=60, stale-while-revalidate=300` | `private, no-store` |
+| `/css/*`、`/js/*`、`/favicon.png` | `public, max-age=300, stale-while-revalidate=86400` | `private, no-store` |
+| `/api/*`、`POST /api/sync` | `private, no-store` | `private, no-store` |
+
+- 媒体 URL 含原始时间戳文件名，已登记媒体因此允许公共长期缓存；保留 `HEAD`、`Range`（`206`）、条件请求，不添加无意义的 `Vary`。**运维约束**：不要用同名文件覆盖已上线媒体；若必须覆盖，需先使 CDN 缓存失效（purge），否则一年 `immutable` 内可能继续返回旧内容。
+- HTML/CSS/JS 的 URL 当前未做内容哈希，所以使用保守的公共 TTL（没有一年 `immutable`）。更新这些资源后，在旧 TTL / `stale-while-revalidate` 窗口内可能看到旧版本；需要立即生效时请 purge，或后续为资源 URL 增加版本/hash。
+- API 响应包含用户/作品数据且无内建鉴权，保持 `private, no-store`，不应被 CDN 公共缓存。错误响应同样不缓存。
+- 媒体来自网上下载的公开影像；服务本身无内建鉴权，暴露到公网前仍应只允许可信用户写入 `VOLUME_DIR`，并按需在反向代理/边界层限制访问。
+
+### 本地预热脚本
+
+[`scripts/preheat-cache.sh`](scripts/preheat-cache.sh) 使用本地 `sh` + `curl`（媒体模式另需 `python3`，不需要 `jq`）对真实 URL 发起 HTTP 请求，**不调用 EdgeOne API**。默认预热 HTML 与内嵌 CSS/JS/favicon：
+
+```sh
+scripts/preheat-cache.sh --base-url https://example.com
+```
+
+显式启用媒体预热（会对每个媒体 URL 真实发起 GET；大型媒体会消耗源站与 EdgeOne 流量，请确认后低峰执行）：
+
+```sh
+scripts/preheat-cache.sh --base-url https://example.com --media
+# 或
+BASE_URL=https://example.com PREHEAT_MEDIA=1 scripts/preheat-cache.sh
+```
+
+媒体预热先 GET `/api/users` 获取用户，对实际存在的 UID 预热 `/user/:uid` 页面，再按 `limit=100` 分页 GET `/api/users/:uid` 提取 `media[].url`，去重后逐个真实 GET。API 只用于发现 URL，**不是**缓存目标；其 `private, no-store` 响应不会也不应被公共缓存。脚本处理 BASE_URL 末尾斜杠、中文/百分号 URL、空用户/空页、分页 `has_more` 与重复 URL；任一请求失败会记录 `FAIL` 并以非零退出码结束。更多参数见 `scripts/preheat-cache.sh --help`。
+
 ## 文档
 
 | 文档 | 说明 |

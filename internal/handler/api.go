@@ -22,7 +22,7 @@ const (
 )
 
 func setPrivateNoStore(c *gin.Context) {
-	c.Header("Cache-Control", "private, no-store")
+	c.Header("Cache-Control", CacheControlNoStore)
 }
 
 func writeDBError(c *gin.Context, err error) {

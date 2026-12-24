@@ -31,6 +31,8 @@ TikTokDownloader/
 ├── main.go                       # 入口：配置（默认监听 127.0.0.1，--host/HOST 覆盖）、路由、启动
 ├── go.mod / go.sum               # Go 模块依赖
 ├── build.bat                     # Windows 编译脚本
+├── scripts/
+│   └── preheat-cache.sh          # 本地 curl 缓存预热脚本（不调用 EdgeOne API）
 ├── data.db                       # SQLite 数据库（运行时生成）
 ├── tikdownloader.exe             # 编译产物
 │
@@ -84,6 +86,7 @@ TikTokDownloader/
 │       │   GetDateIndex()         — GET /api/users/:uid/date-index
 │       │   GetTimelinePosts()    — GET /api/timeline
 │       │
+│       ├── headers.go            # 全局安全响应头、缓存策略常量与默认 no-store
 │       └── static.go             # 静态文件 & 媒体文件服务
 │           ServeMedia()          — GET / HEAD /media/:uid/:file
 │
@@ -196,7 +199,7 @@ YYYY-MM-DD HH.MM.SS-类型-昵称-描述[_序号].扩展名
   └─→ POST /api/sync 手动触发 FullScan
 ```
 
-启动扫描、定时扫描和手动同步共用同一把非阻塞锁（`sync.TryLock`）：同一时刻只运行一个 `FullScan`，并发调用者立即得到 `sync.ErrBusy`，手动接口将其映射为 `409 Conflict`。同一 UID 对应两个用户目录时，`ScanUsers` 因映射歧义返回错误，扫描拒绝执行并保留旧索引。数据库以 WAL 模式打开（`busy_timeout=5000`），页面与媒体响应均使用私有缓存头；媒体仅在数据库中已登记时才提供，支持 `HEAD`/`Range`，非法或未登记请求统一返回 `404`。
+启动扫描、定时扫描和手动同步共用同一把非阻塞锁（`sync.TryLock`）：同一时刻只运行一个 `FullScan`，并发调用者立即得到 `sync.ErrBusy`，手动接口将其映射为 `409 Conflict`。同一 UID 对应两个用户目录时，`ScanUsers` 因映射歧义返回错误，扫描拒绝执行并保留旧索引。数据库以 WAL 模式打开（`busy_timeout=5000`）。响应头与缓存契约见第六节；媒体仅在数据库中已登记时才提供，支持 `HEAD`/`Range`，非法或未登记请求统一返回 `404` 且为 `private, no-store`。
 
 ### 4.4 请求到响应链路（以用户页为例）
 
@@ -291,7 +294,38 @@ loadElement()
 | `style.css` | 全局重置、Post 卡片、Media 网格、Lightbox、用户卡片、搜索栏、响应式 |
 | `nav.css` | 导航栏样式（独立文件便于所有页面共享） |
 
-## 六、安全考量
+## 六、HTTP 响应头、缓存与 CDN 预热
+
+`handler.SecurityHeaders` 作为最外层 `http.Handler` 包在 `http.CrossOriginProtection` 之外（见 `main.go` 的 `newHTTPHandler`），再进入 Gin。因此 Gin 路由响应、404/405、panic 恢复的 500，以及跨源 `POST /api/sync` 被跨源保护拒绝的 403，都经过同一层安全响应头与默认 `Cache-Control: private, no-store`。只有处理器确认响应成功后，才覆盖为公共缓存。
+
+**安全响应头（所有响应）**：
+
+| 头 | 值 |
+|----|-----|
+| `X-Content-Type-Options` | `nosniff` |
+| `Referrer-Policy` | `no-referrer` |
+| `X-Frame-Options` | `DENY` |
+| `Content-Security-Policy` | `frame-ancestors 'none'`（只限制嵌入，不限制内联脚本/样式） |
+| `Permissions-Policy` | `camera=(), microphone=(), geolocation=(), payment=(), usb=()` |
+| `Server` | 不返回（不暴露软件/版本） |
+
+**缓存契约**：
+
+| 路径 | 成功响应 `Cache-Control` | 错误响应 |
+|------|--------------------------|----------|
+| `/media/:uid/:file` | `public, max-age=31536000, immutable` | `private, no-store`（未登记、非法路径、缺失、非法 Range 416 等） |
+| `/`、`/user/:uid`、`/random`、`/timeline` | `public, max-age=60, stale-while-revalidate=300` | `private, no-store` |
+| `/css/*`、`/js/*`、`/favicon.png` | `public, max-age=300, stale-while-revalidate=86400` | `private, no-store` |
+| `/api/*`、`POST /api/sync` | `private, no-store` | `private, no-store` |
+
+- 媒体来自网上下载的公开影像，用户已确认允许公共长期缓存；媒体 URL 含原始时间戳文件名。`mediaCacheWriter` 在 `http.ServeContent` 写出最终状态前按状态设置缓存头：`200`/`206`/`304` 为公共 `immutable`，`4xx/5xx` 为 `private, no-store`。`HEAD`、`Range`、条件请求与正确 MIME 保持不变，正常媒体响应不需要 `Vary`。
+- HTML 与 CSS/JS 的 URL 当前未版本化，因此不能用一年 `immutable`，只使用短 TTL + `stale-while-revalidate`。更新内嵌资源后如需立即生效，应 purge CDN 或等待 TTL 窗口；后续可提出给资源 URL 增加版本/hash，但不在当前范围。
+- API 响应含用户/作品数据和作者信息且无内建鉴权，保持 `private, no-store`，不应被 CDN 公共缓存；所有错误响应同样不缓存。
+- EdgeOne 等 CDN **完全遵循源站响应头**；本项目不调用任何 EdgeOne 管理 API，文档不假设存在自动 purge 集成。
+- 运维约束：不要用同名文件覆盖已上线媒体；如必须覆盖，需先手动 purge CDN 缓存，否则一年 `immutable` 内可能继续返回旧内容。同理，静态资源/HTML 更新后需要立即生效时也应 purge 或等待缓存窗口。
+- 本地预热脚本 [`scripts/preheat-cache.sh`](../scripts/preheat-cache.sh) 使用 POSIX sh + `curl`（媒体模式另需 `python3`，无 jq 依赖）对真实 URL 发起 HTTP 请求，不调用 EdgeOne API。默认 GET `/`、`/random`、`/timeline` 与当前内嵌 CSS/JS/favicon，不假设固定 UID；只有 `--media` 或 `PREHEAT_MEDIA=1` 时才 GET `/api/users`，对实际发现的有效 UID 预热 `/user/:uid`，按 `limit=100` 分页 GET `/api/users/:uid` 提取 `media[].url`，去重后逐个真实 GET。API 调用仅用于发现 URL，不是缓存目标；大媒体预热会消耗源站与 EdgeOne 流量。脚本支持 `--base-url URL`、`BASE_URL`、`--media`、`--no-media`、`--help`，处理末尾斜杠、HTTP 错误、空用户/空页、分页 `has_more`、重复 URL 与中文/百分号 URL，失败时以非零退出码结束。
+
+## 七、安全考量
 
 | 点 | 措施 |
 |----|------|
@@ -299,11 +333,13 @@ loadElement()
 | 监听地址 | 默认仅绑定回环地址 `127.0.0.1`；可用 `--host` / `HOST` 显式开放，非回环监听会记录警告 |
 | 路径遍历 | 媒体 UID 必须为纯数字、文件名必须为单个文件名；在 `VolumeDir` 下用 `os.Root` 打开，拒绝符号链接与非普通文件；违规请求统一返回 `404` |
 | 媒体访问范围 | 仅提供 `media` 表中已登记且属于该用户目录的文件，不回退到目录扫描；响应带 `X-Content-Type-Options: nosniff`，`Content-Type` 仅限媒体白名单 |
+| 响应头与缓存 | 全局中间件设置 nosniff、Referrer-Policy、X-Frame-Options/CSP frame-ancestors、Permissions-Policy，默认 `private, no-store`，不返回 Server；成功媒体 `public, immutable`，API/错误不缓存 |
+| CDN 与预热 | EdgeOne 遵循源站响应头；本地 `scripts/preheat-cache.sh` 用 curl 真实预热，不调用 EdgeOne API；同名覆盖媒体需 purge 或改名 |
 | SQL 注入 | 全部使用参数化查询 `?` |
 | 并发同步 | 启动/定时/手动的全量扫描通过锁串行化，手动接口遇忙返回 `409`，失败保留旧索引 |
 | 前端渲染 | 所有用户内容（描述、昵称）均通过 `&gt;/&lt;` 转义 |
 
-## 七、命名约定
+## 八、命名约定
 
 - 用户目录：`UID{id}_{nickname}_发布作品`
 - Post AwemeID：`{nickname}_{5位序号}`（如 `张三丰_00001`）

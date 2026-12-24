@@ -4,7 +4,7 @@
 
 ## 概览
 
-所有 API 端点返回 `Content-Type: application/json`。基础 URL 为 `http://{host}:{port}`，服务默认只监听回环地址，地址为 `http://127.0.0.1:8080`（可用 `--host` / `HOST` 覆盖）。应用无内建身份认证或授权；局域网访问仅限可信网络或认证反向代理之后，媒体卷只允许可信用户写入。
+所有 API 端点返回 `Content-Type: application/json`。基础 URL 为 `http://{host}:{port}`，服务默认只监听回环地址，地址为 `http://127.0.0.1:8080`（可用 `--host` / `HOST` 覆盖）。应用无内建身份认证或授权；局域网访问仅限可信网络或认证反向代理之后，媒体卷只允许可信用户写入。所有响应（含 403/404/405/500 与跨源拒绝）统一带安全响应头，且默认 `Cache-Control: private, no-store`；仅成功页面、静态资源与已登记媒体按第 10 节契约覆盖为公共缓存。
 
 分页类端点统一接受以下查询参数：
 
@@ -278,7 +278,9 @@
 
 - 只提供数据库 `media` 表中已登记、且属于该用户目录的文件；未登记文件、未知 UID、非法路径或符号链接均返回 `404`（不区分存在性，也不回退到目录扫描）。
 - 文件通过 `os.Root` 限制在 `VolumeDir` 下的用户目录内打开，并拒绝符号链接与非普通文件。
-- 仅对白名单媒体扩展名设置对应 `Content-Type`，同时返回 `X-Content-Type-Options: nosniff` 与 `Cache-Control: private, no-cache`。
+- 仅对白名单媒体扩展名设置对应 `Content-Type`，同时返回 `X-Content-Type-Options: nosniff`；成功的 `200`/`206`/`304` 响应返回 `Cache-Control: public, max-age=31536000, immutable`。
+- 未登记、非法 UID/文件名、文件缺失/符号链接、非法 `Range`（`416`）及其他错误响应保持 `Cache-Control: private, no-store`，不得被公共缓存。
+- 保留 `HEAD`、`Range` 与条件请求支持；正常媒体响应不添加 `Vary`。由于媒体 URL 已被长期 `immutable` 缓存，**不要同名覆盖已上线媒体**；如必须覆盖，需先 purge CDN 缓存。
 - 不再使用 `403` 表示路径遍历；此类请求统一按 `404` 处理。
 
 ---
@@ -303,7 +305,9 @@
 
 **重复 UID**：若 `VolumeDir` 下有两个用户目录声称同一数字 UID，UID 到媒体目录的映射存在歧义，扫描会被拒绝并保留旧索引；通过本接口触发时返回 `500`（`{"error":"sync failed"}`），不会清空或覆盖现有数据。
 
-**跨站请求**：来自跨站浏览器的 `POST /api/sync` 会被 Go 标准库的跨源保护拒绝（CSRF 防护），返回 `403`，该响应是标准的非 JSON 保护响应，不是本接口的 JSON 错误格式；同源请求与非浏览器客户端不受此限制。
+**跨站请求**：来自跨站浏览器的 `POST /api/sync` 会被 Go 标准库的跨源保护拒绝（CSRF 防护），返回 `403`，该响应是标准的非 JSON 保护响应，不是本接口的 JSON 错误格式；同源请求与非浏览器客户端不受此限制。该 `403` 同样带有统一安全响应头与 `Cache-Control: private, no-store`。
+
+**缓存**：`POST /api/sync` 的成功/错误响应（`200`/`409`/`500`，以及上述 `403`）一律 `Cache-Control: private, no-store`，不应被 CDN 公共缓存。
 
 ---
 
@@ -316,7 +320,7 @@
 | `GET /random` | 随机推荐页（`web/random.html`） |
 | `GET /timeline` | 最新动态页（`web/timeline.html`） |
 
-这些路由返回 `text/html`，不是 JSON。
+这些路由返回 `text/html`，不是 JSON。成功响应带 `Cache-Control: public, max-age=60, stale-while-revalidate=300`（页面 URL 未做内容哈希，因此不使用一年 `immutable`）；页面内嵌的 `/css/*`、`/js/*` 与 `/favicon.png` 成功响应带 `Cache-Control: public, max-age=300, stale-while-revalidate=86400`。缺失资源返回 `404` 且为 `private, no-store`。
 
 ---
 
@@ -338,5 +342,36 @@ API 在出错时返回 JSON 格式的 HTTP 错误：
 | 400 | `offset` / `limit` 分页参数非法 |
 | 404 | 媒体未登记、UID/文件名非法、文件不存在，或页面不存在 |
 | 403 | 跨站浏览器 `POST /api/sync` 被标准跨源保护拒绝（非 JSON 标准保护响应） |
+| 405 | 路由存在但方法不允许（例如 `POST /api/users`），响应不缓存 |
 | 409 | 已有全量扫描在进行，手动同步被拒绝（JSON） |
 | 500 | 数据库/文件系统错误、重复 UID 导致扫描被拒绝，或同步失败（JSON） |
+
+所有上述响应（含错误响应）均带安全响应头：`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`X-Frame-Options: DENY`、`Content-Security-Policy: frame-ancestors 'none'`、`Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()`；不返回 `Server` 版本信息。默认缓存策略为 `private, no-store`，错误响应绝不会被设置为公共缓存。
+
+---
+
+## 10. 响应头、缓存与本地预热
+
+CDN（如 EdgeOne）应**完全遵循源站响应头**，本项目不调用 EdgeOne 管理 API。源站缓存契约：
+
+| 路径 | 成功响应 | 失败/错误响应 |
+|------|----------|---------------|
+| `/media/:uid/:file` | `public, max-age=31536000, immutable` | `private, no-store` |
+| `/`、`/user/:uid`、`/random`、`/timeline` | `public, max-age=60, stale-while-revalidate=300` | `private, no-store` |
+| `/css/*`、`/js/*`、`/favicon.png` | `public, max-age=300, stale-while-revalidate=86400` | `private, no-store` |
+| `/api/*`、`POST /api/sync` | `private, no-store` | `private, no-store` |
+
+- API 返回用户/作品数据且无内建鉴权，必须保持 `private, no-store`，不应被公共缓存；媒体错误/未登记路径也不得缓存。
+- 媒体 URL 包含原始时间戳文件名，用户已确认媒体为公开影像，因此允许长期公共缓存；保留 `HEAD`、`Range` 与条件请求。
+- 页面与静态资源 URL 当前未版本化，只给保守 TTL；如需更新后立即生效，可 purge CDN，后续可考虑给资源 URL 增加版本/hash（不在当前范围）。
+- 同名覆盖已上线媒体可能被 `immutable` 缓存继续返回一年；运维上应避免同名覆盖，或必须先 purge。
+
+本地预热使用仓库内 [`scripts/preheat-cache.sh`](../scripts/preheat-cache.sh)（POSIX sh + curl；媒体模式另需 python3，无 jq 依赖），对真实 URL 发请求，不调用 EdgeOne API：
+
+```sh
+scripts/preheat-cache.sh --base-url https://example.com
+scripts/preheat-cache.sh --base-url https://example.com --media
+BASE_URL=https://example.com PREHEAT_MEDIA=1 scripts/preheat-cache.sh
+```
+
+默认预热 HTML/静态资源；只有 `--media` 或 `PREHEAT_MEDIA=1` 才 GET `/api/users`，对实际发现的有效 UID 预热 `/user/:uid`，并以 `limit=100` 分页 GET `/api/users/:uid`，提取去重后的 `media[].url` 逐个真实 GET。API 调用仅用于发现 URL，不是公共缓存目标。脚本处理末尾斜杠、HTTP 错误、空用户/空列表、分页 `has_more`、重复 URL 和中文/百分号 URL；大媒体预热会消耗源站与 EdgeOne 流量，请按需执行。
