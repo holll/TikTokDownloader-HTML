@@ -47,9 +47,16 @@
           }
           return;
         }
-        // 远离视口时暂停并释放解码/网络资源；保留地址以便恢复。
+        // Reel 作者主页的封面是可回滑浏览的缩略图：暂停但保留 src，避免反复加载。
         if (!video.paused) video.pause();
         if (_activeVideo === video) _activeVideo = null;
+        var profilePreview = video.closest && video.closest('.reel-profile-grid');
+        if (profilePreview) {
+          var viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
+          var rect = entry.boundingClientRect;
+          var keepDistance = Math.max(1, viewportHeight) * 3;
+          if (rect.bottom > -keepDistance && rect.top < viewportHeight + keepDistance) return;
+        }
         var currentSrc = video.getAttribute('src');
         if (currentSrc) {
           video.setAttribute('data-media-src', currentSrc);
@@ -105,6 +112,49 @@
     watchVideoVisibility(video);
   }
 
+  // ── 作者主页图片资源窗口 ───────────────────────────────────
+  var _imageObserver = null;
+  var _observedImages = new Set();
+
+  function ensureImageObserver() {
+    if (_imageObserver) return _imageObserver;
+    if (!('IntersectionObserver' in window)) return null;
+    var profileRoot = document.getElementById('reel-profile-scroll');
+    _imageObserver = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        var image = entry.target;
+        if (entry.isIntersecting) {
+          var deferredSrc = image.getAttribute('data-media-src');
+          if (deferredSrc && !image.getAttribute('src')) image.setAttribute('src', deferredSrc);
+          return;
+        }
+        var viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
+        var rect = entry.boundingClientRect;
+        var keepDistance = Math.max(1, viewportHeight) * 3;
+        if (rect.bottom > -keepDistance && rect.top < viewportHeight + keepDistance) return;
+        var currentSrc = image.getAttribute('src');
+        if (currentSrc) {
+          image.setAttribute('data-media-src', currentSrc);
+          image.removeAttribute('src');
+        }
+      });
+    }, { root: profileRoot, threshold: 0.01 });
+    return _imageObserver;
+  }
+
+  function watchImageVisibility(image) {
+    var observer = ensureImageObserver();
+    if (!observer || _observedImages.has(image)) return;
+    _observedImages.add(image);
+    observer.observe(image);
+  }
+
+  function unwatchImageVisibility(image) {
+    if (!_observedImages.has(image)) return;
+    _observedImages.delete(image);
+    if (_imageObserver) _imageObserver.unobserve(image);
+  }
+
   // ── 懒加载核心 ─────────────────────────────────────────────
   var _lazyObserver = null;
   var _observed = new Set();
@@ -124,6 +174,9 @@
       el.load();
       // 绑定互斥播放 + 可见性检测
       bindVideoExclusive(el);
+    } else if (el.tagName === 'IMG' && el.closest && el.closest('.reel-profile-grid')) {
+      el.setAttribute('data-media-src', src);
+      watchImageVisibility(el);
     }
   }
 
@@ -196,6 +249,10 @@
           unwatchVideoVisibility(videos[j]);
           if (_activeVideo === videos[j]) _activeVideo = null;
         }
+      }
+      var images = node.querySelectorAll('img');
+      for (var k = 0; k < images.length; k++) {
+        if (_observedImages.has(images[k])) unwatchImageVisibility(images[k]);
       }
     }
   }

@@ -4,7 +4,7 @@
 
 ## 一、项目概述
 
-TikTokDownloader（抖音下载器）是一个**本地抖音作品资源归档管理工具**。它扫描硬盘上按用户分组的已下载媒体文件目录，解析文件名中的元数据（时间、类型、描述等），将其索引到 SQLite 数据库，然后通过内嵌的 Web 服务器提供浏览、搜索、瀑布流展示等功能。
+TikTokDownloader（抖音下载器）是一个**本地抖音作品资源归档管理工具**。它扫描硬盘上按用户分组的已下载媒体文件目录，解析文件名中的元数据（时间、类型、描述等），将其索引到 SQLite 数据库，然后通过内嵌的 Web 服务器提供 Reel 浏览和媒体灯箱。
 
 ### 核心价值
 
@@ -91,33 +91,23 @@ TikTokDownloader/
 │           ServeMedia()          — GET / HEAD /media/:uid/:file
 │
 ├── web/
-│   ├── index.html                # 总索引页（用户卡片网格）
-│   ├── user.html                 # 用户作品页（瀑布流）
-│   ├── random.html               # 随机推荐页（瀑布流 + 用户徽标）
-│   ├── timeline.html             # 最新动态页（全部用户作品聚合）
+│   ├── home.html                 # 首页（时间排序 Reel）
+│   ├── index.html                # 关注入口（时间线 Reel）
+│   ├── user.html                 # 用户作品页（用户 Reel）
+│   ├── random.html               # 推荐页（随机 Reel）
+│   ├── timeline.html             # 最新动态页（时间线 Reel）
 │   │
 │   ├── css/
 │   │   ├── style.css             # 主样式（500+ 行）
-│   │   ├── nav.css               # 导航栏样式
+│   │   ├── nav.css               # 底部导航基础样式（桌面 rail 在 desktop.css 中覆盖）
+│   │   ├── desktop.css           # ≥1024px 桌面大屏 UI（左侧 rail、编辑式信息流、Reel 放映室）
 │   │   └── reel-fixes.css        # Reel 原生 dialog 样式
 │   │
 │   └── js/
-│       ├── app.js                # 前端核心逻辑
+│       ├── app.js                # Reel 共用 API/文本辅助函数
 │       │   fetchJSON             — API 请求封装
-│       │   renderPostCard        — 用户页卡片
-│       │   renderFeedPostCard    — Feed 页卡片（含用户徽标）
-│       │   renderMediaGrid       — 媒体网格（图片/视频）
-│       │   loadUsers/filterUsers — 索引页逻辑
-│       │   loadUserPosts         — 用户作品瀑布流
-│       │   loadRandomPosts       — 随机推荐加载
-│       │   loadTimelinePosts     — 时间线加载
-│       │   setupWaterfall        — 用户页瀑布流观察者
-│       │   setupFeedWaterfall    — Feed 瀑布流观察者
-│       │
-│       │       toggleOrder            — 切换正序/倒序
-│       │       loadDateIndex          — 加载日期索引
-│       │       toggleDatePanel        — 展开/收起日期面板
-│       │       resetAndLoad           — 跳转 + 重建瀑布流
+│       │   escapeHTML             — HTML 转义
+│       │   highlightHashtags      — 描述中的话题高亮
 │       │
 │       ├── lazy-loader.js        # 懒加载引擎
 │       │   initLazyLoad(root)    — IntersectionObserver 监控 data-src
@@ -129,7 +119,7 @@ TikTokDownloader/
 │       │   lbNavigate()          — 左右切换
 │       │   支持：滚轮缩放、拖拽平移、双指捏合、左滑切换
 │       │
-│       └── reel.js               # 随机推荐页 Reel 全屏浏览
+│       └── reel.js               # 所有页面共用的 Reel 浏览与媒体生命周期
 ```
 
 ## 四、数据流
@@ -225,51 +215,44 @@ handler.GetUserPosts → db.GetUserPosts
   └─ SELECT * FROM media WHERE post_id IN (...) (批量回填)
   │
   ▼
-响应 JSON → 前端 renderPostCard → innerHTML
+响应 JSON → Reel `fetchMore()` → `buildSlide()` → `#reel-container`
   │
   ▼
 IntersectionObserver 监控 sentinel → 滚动触发下一页
 ```
 
-### 4.5 懒加载流程
+### 4.5 Reel 媒体窗口
 
 ```
-页面渲染 HTML
+Reel renderSlides()
   │
-  ├─ <img data-src="/media/uid/file.jpg" loading="lazy">
-  └─ <video data-src="/media/uid/file.mp4" preload="metadata">
-  │
-  ▼
-initLazyLoad() / initLazyLoad(container)
-  │
-  ├─ querySelectorAll('[data-src]')
-  └─ IntersectionObserver (rootMargin: 200px)
-       │
-       ▼
-元素进入视口（提前 200px）
-  │
-  ▼
-loadElement()
-  ├─ img: data-src → src
-  └─ video: data-src → src, 调用 el.load()
+  ├─ 当前 slide：加载并播放
+  ├─ 下一条 slide：preload=auto 预热
+  ├─ 上一条 slide：保留 metadata
+  └─ 更远 slide：移除 src 并调用 load() 释放资源
+
+图集只加载当前图片与邻图；滚动拖动期间只更新位置，停稳后更新媒体窗口。
 ```
 
 ## 五、前端页面结构
 
 ### 5.1 页面概览
 
-| 页面 | URL | 数据 API | 渲染函数 | 瀑布流 |
-|------|-----|---------|---------|--------|
-| 总索引 | `/` | `/api/users` | `renderUserCards` | 无 |
-| 用户作品 | `/user/:uid` | `/api/users/:uid` | `renderPostCard` | offset 分页 |
-| 随机推荐 | `/random` | `/api/random` | `renderFeedPostCard` | 随机批次 |
-| 最新动态 | `/timeline` | `/api/timeline` | `renderFeedPostCard` | offset 分页 |
+| 页面 | URL | 数据 API | 渲染方式 |
+|------|-----|---------|---------|
+| 首页 | `/` | `/api/timeline` | 时间线 Reel |
+| 推荐 | `/random` | `/api/random` | 随机 Reel |
+| 关注 | `/following` | `/api/timeline` | 时间线 Reel |
+| 用户作品 | `/user/:uid` | `/api/users/:uid` | 用户 Reel |
+| 最新动态 | `/timeline` | `/api/timeline` | 时间线 Reel |
+
+所有设备进入同一套 Reel；移动端是纵向全屏放映，桌面端由 `desktop.css` 调整为媒体列 + 信息栏。
 
 ### 5.2 组件复用
 
 ```
 ┌─────────────────────────────────────────────┐
-│               nav-bar (所有页面)             │
+│      tab-bar (移动底部 / 桌面左侧 rail)       │
 ├─────────────────────────────────────────────┤
 │                页面特有 header               │
 ├─────────────────────────────────────────────┤
@@ -292,7 +275,8 @@ loadElement()
 | 文件 | 职责 |
 |------|------|
 | `style.css` | 全局重置、Post 卡片、Media 网格、Lightbox、用户卡片、搜索栏、响应式 |
-| `nav.css` | 导航栏样式（独立文件便于所有页面共享） |
+| `nav.css` | 移动端底部导航基础样式（首页 / 推荐 / 关注，独立文件便于所有页面与 Reel 共享） |
+| `desktop.css` | ≥1024px 桌面大屏 UI：左侧 rail、编辑式信息流、关注页网格、用户页头部、Reel 放映室与作者 modal |
 
 ## 六、HTTP 响应头、缓存与 CDN 预热
 
@@ -314,7 +298,7 @@ loadElement()
 | 路径 | 成功响应 `Cache-Control` | 错误响应 |
 |------|--------------------------|----------|
 | `/media/:uid/:file` | `public, max-age=31536000, immutable` | `private, no-store`（未登记、非法路径、缺失、非法 Range 416 等） |
-| `/`、`/user/:uid`、`/random`、`/timeline` | `public, max-age=60, stale-while-revalidate=300` | `private, no-store` |
+| `/`、`/following`、`/user/:uid`、`/random`、`/timeline` | `public, max-age=60, stale-while-revalidate=300` | `private, no-store` |
 | `/css/*`、`/js/*`、`/favicon.png` | `public, max-age=300, stale-while-revalidate=86400` | `private, no-store` |
 | `/api/*`、`POST /api/sync` | `private, no-store` | `private, no-store` |
 
@@ -323,7 +307,7 @@ loadElement()
 - API 响应含用户/作品数据和作者信息且无内建鉴权，保持 `private, no-store`，不应被 CDN 公共缓存；所有错误响应同样不缓存。
 - EdgeOne 等 CDN **完全遵循源站响应头**；本项目不调用任何 EdgeOne 管理 API，文档不假设存在自动 purge 集成。
 - 运维约束：不要用同名文件覆盖已上线媒体；如必须覆盖，需先手动 purge CDN 缓存，否则一年 `immutable` 内可能继续返回旧内容。同理，静态资源/HTML 更新后需要立即生效时也应 purge 或等待缓存窗口。
-- 本地预热脚本 [`scripts/preheat-cache.sh`](../scripts/preheat-cache.sh) 使用 POSIX sh + `curl`（媒体模式另需 `python3`，无 jq 依赖）对真实 URL 发起 HTTP 请求，不调用 EdgeOne API。默认 GET `/`、`/random`、`/timeline` 与当前内嵌 CSS/JS/favicon，不假设固定 UID；只有 `--media` 或 `PREHEAT_MEDIA=1` 时才 GET `/api/users`，对实际发现的有效 UID 预热 `/user/:uid`，按 `limit=100` 分页 GET `/api/users/:uid` 提取 `media[].url`，去重后逐个真实 GET。API 调用仅用于发现 URL，不是缓存目标；大媒体预热会消耗源站与 EdgeOne 流量。脚本支持 `--base-url URL`、`BASE_URL`、`--media`、`--no-media`、`--help`，处理末尾斜杠、HTTP 错误、空用户/空页、分页 `has_more`、重复 URL 与中文/百分号 URL，失败时以非零退出码结束。
+- 本地预热脚本 [`scripts/preheat-cache.sh`](../scripts/preheat-cache.sh) 使用 POSIX sh + `curl`（媒体模式另需 `python3`，无 jq 依赖）对真实 URL 发起 HTTP 请求，不调用 EdgeOne API。默认 GET `/`、`/random`、`/following`、`/timeline` 与当前内嵌 CSS/JS/favicon，不假设固定 UID；只有 `--media` 或 `PREHEAT_MEDIA=1` 时才 GET `/api/users`，对实际发现的有效 UID 预热 `/user/:uid`，按 `limit=100` 分页 GET `/api/users/:uid` 提取 `media[].url`，去重后逐个真实 GET。API 调用仅用于发现 URL，不是缓存目标；大媒体预热会消耗源站与 EdgeOne 流量。脚本支持 `--base-url URL`、`BASE_URL`、`--media`、`--no-media`、`--help`，处理末尾斜杠、HTTP 错误、空用户/空页、分页 `has_more`、重复 URL 与中文/百分号 URL，失败时以非零退出码结束。
 
 ## 七、安全考量
 

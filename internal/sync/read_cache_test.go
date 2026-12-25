@@ -82,6 +82,7 @@ func TestFailedFullScanPreservesReadCache(t *testing.T) {
 	if err := FullScan(volumeDir); err != nil {
 		t.Fatalf("initial FullScan: %v", err)
 	}
+	markDirectoryChanged(t, volumeDir, "UID303_丙_发布作品")
 	primeReadCache(t)
 	before := db.GetReadCacheStats()
 
@@ -113,6 +114,7 @@ func TestCanceledFullScanPreservesReadCache(t *testing.T) {
 	if err := FullScan(volumeDir); err != nil {
 		t.Fatalf("initial FullScan: %v", err)
 	}
+	markDirectoryChanged(t, volumeDir, "UID304_丁_发布作品")
 	primeReadCache(t)
 	before := db.GetReadCacheStats()
 
@@ -148,6 +150,7 @@ func TestBusyFullScanPreservesReadCache(t *testing.T) {
 	if err := FullScan(volumeDir); err != nil {
 		t.Fatalf("initial FullScan: %v", err)
 	}
+	markDirectoryChanged(t, volumeDir, "UID305_戊_发布作品")
 	primeReadCache(t)
 
 	original := parser.CollectMediaFilesChecked

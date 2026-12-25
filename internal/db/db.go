@@ -245,6 +245,17 @@ func migrateTx(ctx context.Context, d *sql.DB) error {
 		users_count INTEGER,
 		posts_count INTEGER
 	);
+
+	-- The old scan_state contained redundant JSON and is disposable. Do not
+	-- trust it to certify rows from an older full-rebuild implementation.
+	DROP TABLE IF EXISTS scan_state;
+	CREATE TABLE IF NOT EXISTS scan_index_state (
+		uid          TEXT PRIMARY KEY REFERENCES users(uid) ON DELETE CASCADE,
+		dir_mtime_ns INTEGER NOT NULL,
+		version      INTEGER NOT NULL,
+		posts_count  INTEGER NOT NULL,
+		media_files  INTEGER NOT NULL
+	);
 	`
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {

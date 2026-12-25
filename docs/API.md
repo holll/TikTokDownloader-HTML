@@ -190,11 +190,11 @@
 
 ---
 
-## 4. 随机推荐
+## 4. 推荐（随机流）
 
 ### `GET /api/random`
 
-返回跨用户的随机作品集。每次请求返回不同的随机组合。
+返回跨用户的随机作品集。每次请求返回不同的随机组合，前端“推荐”全屏 Reel 使用本接口。
 
 **查询参数**：
 
@@ -202,7 +202,7 @@
 |------|--------|------|
 | `limit` | 20 | 每页条数（最大 100） |
 
-> 注意：随机推荐**不支持 `offset` 分页**。每次请求都是独立的随机选取。多次请求可能包含重复作品。
+> 注意：随机流**不支持 `offset` 分页**。每次请求都是独立的随机选取。多次请求可能包含重复作品。
 
 **响应示例**：
 
@@ -244,11 +244,11 @@
 
 ---
 
-## 5. 最新动态（时间线）
+## 5. 首页时间线
 
 ### `GET /api/timeline`
 
-返回所有用户作品（视频、图集、实况），按发布时间倒序排列。支持分页。
+返回所有用户作品（视频、图集、实况），按发布时间倒序排列。支持分页；前端“首页”全屏 Reel 使用本接口，旧 `/timeline` 列表页也复用它。
 
 **查询参数**：
 
@@ -257,7 +257,7 @@
 | `offset` | 0 | 偏移量 |
 | `limit` | 20 | 每页条数（最大 100） |
 
-**响应格式**：同 `FeedResponse`（见随机推荐）。
+**响应格式**：同 `FeedResponse`（见推荐随机流）。
 
 ---
 
@@ -315,10 +315,11 @@
 
 | 路径 | 返回内容 |
 |------|---------|
-| `GET /` | 总索引页（`web/index.html`） |
+| `GET /` | 首页（`web/home.html`，按时间排序的全屏 Reel） |
+| `GET /following` | 关注页（`web/index.html`，全部用户卡片网格） |
 | `GET /user/:uid` | 用户作品页（`web/user.html`） |
-| `GET /random` | 随机推荐页（`web/random.html`） |
-| `GET /timeline` | 最新动态页（`web/timeline.html`） |
+| `GET /random` | 推荐页（`web/random.html`，随机排序的全屏 Reel） |
+| `GET /timeline` | 最新动态页（`web/timeline.html`，旧列表页） |
 
 这些路由返回 `text/html`，不是 JSON。成功响应带 `Cache-Control: public, max-age=60, stale-while-revalidate=300`（页面 URL 未做内容哈希，因此不使用一年 `immutable`）；页面内嵌的 `/css/*`、`/js/*` 与 `/favicon.png` 成功响应带 `Cache-Control: public, max-age=300, stale-while-revalidate=86400`。缺失资源返回 `404` 且为 `private, no-store`。
 
@@ -357,7 +358,7 @@ CDN（如 EdgeOne）应**完全遵循源站响应头**，本项目不调用 Edge
 | 路径 | 成功响应 | 失败/错误响应 |
 |------|----------|---------------|
 | `/media/:uid/:file` | `public, max-age=31536000, immutable` | `private, no-store` |
-| `/`、`/user/:uid`、`/random`、`/timeline` | `public, max-age=60, stale-while-revalidate=300` | `private, no-store` |
+| `/`、`/following`、`/user/:uid`、`/random`、`/timeline` | `public, max-age=60, stale-while-revalidate=300` | `private, no-store` |
 | `/css/*`、`/js/*`、`/favicon.png` | `public, max-age=300, stale-while-revalidate=86400` | `private, no-store` |
 | `/api/*`、`POST /api/sync` | `private, no-store` | `private, no-store` |
 

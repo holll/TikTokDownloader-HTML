@@ -28,9 +28,41 @@
   background: #000;
 }
 
-#reel-overlay[open] #reel-close-btn,
 #reel-overlay[open] #reel-mute-btn {
   display: flex;
+}
+
+/* 应用底部 Tab 在 Reel 全屏层内复用同一套结构，改为深色覆盖层。 */
+#reel-overlay .reel-tab-bar {
+  position: absolute;
+  z-index: 4;
+  background: rgba(12, 12, 12, 0.94);
+  border-top-color: rgba(255, 255, 255, 0.1);
+  box-shadow: none;
+}
+#reel-overlay .reel-tab-bar .tab-item {
+  color: rgba(255, 255, 255, 0.62);
+}
+#reel-overlay .reel-tab-bar .tab-item:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+}
+#reel-overlay .reel-tab-bar .tab-item:focus-visible {
+  outline-color: #fff;
+}
+#reel-overlay .reel-tab-bar .tab-item.active {
+  background: rgba(255, 255, 255, 0.1);
+  color: #fff;
+}
+#reel-overlay .reel-tab-bar .tab-item.active:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+}
+
+/* 主页打开或拖动时，Reel 自身的控件让位给主页。 */
+#reel-overlay[open].reel-profile-open #reel-mute-btn,
+#reel-overlay[open].reel-profile-open .reel-tab-bar {
+  display: none;
 }
 
 .reel-status {

@@ -20,10 +20,13 @@ type MediaFile struct {
 
 // Media is one item (image or video) inside a Post
 type Media struct {
-	Type     string `json:"type"` // "video" | "image"
-	Filename string `json:"filename"`
-	Part     int    `json:"part"`
-	URL      string `json:"url"` // frontend-ready src path
+	Type      string `json:"type"` // "video" | "image"
+	Filename  string `json:"filename"`
+	Part      int    `json:"part"`
+	URL       string `json:"url"` // frontend-ready src path
+	Poster    string `json:"poster,omitempty"`
+	PosterURL string `json:"poster_url,omitempty"`
+	Thumbnail string `json:"thumbnail,omitempty"`
 }
 
 // Post is a single 作品 containing one or more Media

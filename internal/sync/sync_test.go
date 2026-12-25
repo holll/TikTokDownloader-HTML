@@ -101,6 +101,7 @@ func TestFullScanReadErrorRollsBackOldIndex(t *testing.T) {
 		t.Fatalf("initial FullScan: %v", err)
 	}
 
+	markDirectoryChanged(t, volumeDir, "UID7_丙_发布作品")
 	collectMediaFiles = func(string) ([]*models.MediaFile, error) {
 		return nil, errors.New("synthetic directory read failure")
 	}
@@ -159,21 +160,21 @@ func TestFullScanCollectsMediaOutsideWriteTransaction(t *testing.T) {
 	volumeDir := setupSyncEnv(t)
 	writeUserDir(t, volumeDir, "UID11_戊_发布作品", "2026-04-04 10.00.00-图集-戊-图片.png")
 
+	if _, err := db.DB.Exec("CREATE TABLE write_probe (value INT)"); err != nil {
+		t.Fatal(err)
+	}
 	original := parser.CollectMediaFilesChecked
 	collectMediaFiles = func(dir string) ([]*models.MediaFile, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		if _, err := db.DB.ExecContext(ctx,
-			"INSERT INTO sync_log (scanned_at, users_count, posts_count) VALUES ('outside-tx-probe', 0, 0)"); err != nil {
+			"INSERT INTO write_probe VALUES (1)"); err != nil {
 			t.Errorf("write probe during directory read failed (directory read appears to be inside the write transaction): %v", err)
 		}
 		return original(dir)
 	}
 	if err := FullScan(volumeDir); err != nil {
 		t.Fatalf("FullScan: %v", err)
-	}
-	if _, err := db.DB.Exec("DELETE FROM sync_log WHERE scanned_at = 'outside-tx-probe'"); err != nil {
-		t.Fatal(err)
 	}
 
 	u, p, m := counts(t)
@@ -199,7 +200,9 @@ func TestFullScanContextCanceledBeforeWritePreservesOldIndex(t *testing.T) {
 		t.Fatalf("initial FullScan: %v", err)
 	}
 
+	markDirectoryChanged(t, volumeDir, "UID13_庚_发布作品")
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	original := parser.CollectMediaFilesChecked
 	collectMediaFiles = func(dir string) ([]*models.MediaFile, error) {
 		files, err := original(dir)
@@ -237,6 +240,7 @@ func TestFullScanWriteErrorRollsBackOldIndex(t *testing.T) {
 	t.Cleanup(func() { _, _ = db.DB.Exec("DROP TRIGGER IF EXISTS fail_sync_media") })
 
 	writeUserDir(t, volumeDir, "UID15_辛_发布作品", "2026-06-07 10.00.00-图集-辛-触发失败.png")
+	markDirectoryChanged(t, volumeDir, "UID15_辛_发布作品")
 	if err := FullScan(volumeDir); err == nil || !strings.Contains(err.Error(), "synthetic insert failure") {
 		t.Fatalf("FullScan error = %v, want synthetic insert failure", err)
 	}
@@ -251,6 +255,144 @@ func TestFullScanWriteErrorRollsBackOldIndex(t *testing.T) {
 	}
 	if filename != "2026-06-06 10.00.00-图集-辛-图片.png" {
 		t.Fatalf("old media filename = %q, want original", filename)
+	}
+}
+
+func markDirectoryChanged(t *testing.T, root, name string) {
+	t.Helper()
+	path := filepath.Join(root, name)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mtime := info.ModTime().Add(2 * time.Second)
+	if err := os.Chtimes(path, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestScanKeepsUnchangedRowsAcrossReopen(t *testing.T) {
+	volumeDir := setupSyncEnv(t)
+	const first = "UID401_己_发布作品"
+	const second = "UID402_庚_发布作品"
+	writeUserDir(t, volumeDir, first, "2026-05-05 10.00.00-图集-己-图片.png")
+	writeUserDir(t, volumeDir, second, "2026-05-05 10.00.00-图集-庚-图片.png")
+	if err := FullScan(volumeDir); err != nil {
+		t.Fatal(err)
+	}
+	var original int64
+	if err := db.DB.QueryRow("SELECT id FROM posts WHERE uid = '401'").Scan(&original); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	if err := db.Init(filepath.Join(filepath.Dir(volumeDir), "data # %.db")); err != nil {
+		t.Fatal(err)
+	}
+	// Fail if the unchanged user's index is touched, even in the write phase.
+	if _, err := db.DB.Exec(`CREATE TRIGGER keep_401 BEFORE DELETE ON posts WHEN OLD.uid = '401'
+		BEGIN SELECT RAISE(ABORT, 'unchanged index was rewritten'); END`); err != nil {
+		t.Fatal(err)
+	}
+	collectMediaFiles = func(path string) ([]*models.MediaFile, error) {
+		if filepath.Base(path) != second {
+			return nil, fmt.Errorf("unexpected directory read: %s", path)
+		}
+		return parser.CollectMediaFilesChecked(path)
+	}
+	if err := FullScan(volumeDir); err != nil {
+		t.Fatal(err)
+	}
+	writeUserDir(t, volumeDir, second, "2026-05-06 10.00.00-图集-庚-新图.png")
+	markDirectoryChanged(t, volumeDir, second)
+	if err := FullScan(volumeDir); err != nil {
+		t.Fatal(err)
+	}
+	if u, p, m := counts(t); u != 2 || p != 3 || m != 3 {
+		t.Fatalf("after change = %d/%d/%d, want 2/3/3", u, p, m)
+	}
+	if err := os.Rename(filepath.Join(volumeDir, second), filepath.Join(t.TempDir(), second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := FullScan(volumeDir); err != nil {
+		t.Fatal(err)
+	}
+	if u, p, m := counts(t); u != 1 || p != 1 || m != 1 {
+		t.Fatalf("after removal = %d/%d/%d, want 1/1/1", u, p, m)
+	}
+	var retained int64
+	if err := db.DB.QueryRow("SELECT id FROM posts WHERE uid = '401'").Scan(&retained); err != nil || retained != original {
+		t.Fatalf("unchanged ID = %d, err = %v; want %d", retained, err, original)
+	}
+	var states int
+	if err := db.DB.QueryRow("SELECT COUNT(*) FROM scan_index_state").Scan(&states); err != nil || states != 1 {
+		t.Fatalf("scan states = %d, err = %v; want 1", states, err)
+	}
+}
+
+func TestScanRebuildsWhenDirectoryTimestampWasRestored(t *testing.T) {
+	volume := setupSyncEnv(t)
+	const name = "UID403_己_发布作品"
+	writeUserDir(t, volume, name, "2026-05-05 10.00.00-图集-己-旧.png")
+	path := filepath.Join(volume, name)
+	mtime := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(path, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	if err := FullScan(volume); err != nil {
+		t.Fatal(err)
+	}
+	writeUserDir(t, volume, name, "2026-05-06 10.00.00-图集-己-新.png")
+	if err := os.Chtimes(path, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	if err := FullScan(volume); err != nil {
+		t.Fatal(err)
+	}
+	if _, p, _ := counts(t); p != 1 {
+		t.Fatalf("incremental posts = %d, want 1", p)
+	}
+	if err := RebuildContext(context.Background(), volume); err != nil {
+		t.Fatal(err)
+	}
+	if _, p, _ := counts(t); p != 2 {
+		t.Fatalf("rebuilt posts = %d, want 2", p)
+	}
+}
+
+func TestScanRebuildsLegacyIndexWithoutTrustingJSON(t *testing.T) {
+	volume := setupSyncEnv(t)
+	const name = "UID404_己_发布作品"
+	writeUserDir(t, volume, name, "2026-05-05 10.00.00-图集-己-图片.png")
+	if err := FullScan(volume); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DB.Exec(`DROP TABLE scan_index_state;
+		CREATE TABLE scan_state (uid TEXT PRIMARY KEY, dir_name TEXT NOT NULL,
+			dir_path TEXT NOT NULL, dir_mtime_ns INTEGER NOT NULL, posts_json TEXT NOT NULL,
+			media_files INTEGER NOT NULL DEFAULT 0);
+		INSERT INTO scan_state SELECT uid, dir_name, dir_path, 0, '[]', 0 FROM users`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	if err := db.Init(filepath.Join(filepath.Dir(volume), "data # %.db")); err != nil {
+		t.Fatal(err)
+	}
+	if u, p, m := counts(t); u != 1 || p != 1 || m != 1 {
+		t.Fatalf("migration changed existing index: %d/%d/%d", u, p, m)
+	}
+	reads := 0
+	collectMediaFiles = func(path string) ([]*models.MediaFile, error) {
+		reads++
+		return parser.CollectMediaFilesChecked(path)
+	}
+	if err := FullScan(volume); err != nil {
+		t.Fatal(err)
+	}
+	if reads != 1 {
+		t.Fatalf("legacy directory reads = %d, want 1", reads)
+	}
+	if u, p, m := counts(t); u != 1 || p != 1 || m != 1 {
+		t.Fatalf("rebuilt legacy index = %d/%d/%d, want 1/1/1", u, p, m)
 	}
 }
 
@@ -374,6 +516,45 @@ func BenchmarkFullScan(b *testing.B) {
 		}
 	}
 
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := RebuildContext(context.Background(), volumeDir); err != nil {
+			b.Fatalf("FullScan: %v", err)
+		}
+	}
+}
+
+// BenchmarkFullScanCached measures a repeated scan where user directories are
+// unchanged and the index remains untouched.
+func BenchmarkFullScanCached(b *testing.B) {
+	root := b.TempDir()
+	volumeDir := filepath.Join(root, "volume")
+	if err := os.MkdirAll(volumeDir, 0o755); err != nil {
+		b.Fatal(err)
+	}
+	if err := db.Init(filepath.Join(root, "data.db")); err != nil {
+		b.Fatalf("db.Init: %v", err)
+	}
+	defer db.Close()
+
+	for u := 0; u < 10; u++ {
+		dir := filepath.Join(volumeDir, fmt.Sprintf("UID%d_用户%d_发布作品", 1000+u, u))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			b.Fatal(err)
+		}
+		for p := 0; p < 10; p++ {
+			for m := 0; m < 3; m++ {
+				name := fmt.Sprintf("2026-01-%02d 10.00.00-图集-用户%d-作品%d_%d.png", p+1, u, p, m+1)
+				if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+	}
+	if err := FullScan(volumeDir); err != nil {
+		b.Fatalf("warmup FullScan: %v", err)
+	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

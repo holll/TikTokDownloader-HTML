@@ -182,21 +182,17 @@ func CollectMediaFiles(dirPath string) []*models.MediaFile {
 	return files
 }
 
-// CollectMediaFilesChecked is like CollectMediaFiles but returns directory and
-// entry metadata errors. Only regular files (not symlinks, FIFOs, devices or
-// directories) are considered media files.
+// CollectMediaFilesChecked reads one directory and parses regular media filenames.
+// Directory entries with a known type require no additional per-file stat;
+// os.ReadDir handles filesystems that do not provide a type in the dirent.
 func CollectMediaFilesChecked(dirPath string) ([]*models.MediaFile, error) {
 	entries, err := os.ReadDir(dirPath)
 	if err != nil {
 		return nil, err
 	}
-	var files []*models.MediaFile
+	files := make([]*models.MediaFile, 0, len(entries))
 	for _, e := range entries {
-		info, err := e.Info()
-		if err != nil {
-			return nil, err
-		}
-		if !info.Mode().IsRegular() {
+		if e.Type()&os.ModeType != 0 {
 			continue
 		}
 		if mf := ParseFilename(e.Name()); mf != nil {

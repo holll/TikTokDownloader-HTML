@@ -17,6 +17,7 @@ type UserInfo struct {
 	Nickname string
 	DirName  string
 	DirPath  string // full absolute path to the media directory
+	ModTime  time.Time
 }
 
 // ParseUserDirName parses and validates a user media directory name.
@@ -65,7 +66,6 @@ func ScanUsers(volumeDir string) ([]UserInfo, error) {
 
 	var users []UserInfo
 	seenUID := make(map[string]int)
-	modTimes := make(map[string]time.Time)
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -79,26 +79,28 @@ func ScanUsers(volumeDir string) ([]UserInfo, error) {
 		if err != nil {
 			return nil, fmt.Errorf("stat user directory %q: %w", name, err)
 		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("user directory %q changed during enumeration", name)
+		}
 		candidateTime := info.ModTime()
 		candidate := UserInfo{
 			UID:      uid,
 			Nickname: nickname,
 			DirName:  name,
 			DirPath:  filepath.Join(volumeDir, name),
+			ModTime:  candidateTime,
 		}
 		previousIndex, duplicate := seenUID[uid]
 		if !duplicate {
 			seenUID[uid] = len(users)
-			modTimes[uid] = candidateTime
 			users = append(users, candidate)
 			continue
 		}
 
 		previous := users[previousIndex]
-		previousTime := modTimes[uid]
+		previousTime := previous.ModTime
 		if candidateTime.After(previousTime) {
 			users[previousIndex] = candidate
-			modTimes[uid] = candidateTime
 			log.Printf("[scanner] WARN duplicate UID %s: directories %q (%s) and %q (%s); selecting newer directory %q",
 				uid, previous.DirName, previousTime.Format(time.RFC3339), name, candidateTime.Format(time.RFC3339), name)
 		} else {

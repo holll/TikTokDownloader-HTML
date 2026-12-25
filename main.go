@@ -77,7 +77,11 @@ func buildRouter(volumeDir string) *gin.Engine {
 	// a shared CDN cannot serve stale or user-specific data by default.
 	r.POST("/api/sync", func(c *gin.Context) {
 		log.Println("[api] 收到手动同步请求...")
-		if err := sync.FullScanContext(c.Request.Context(), volumeDir); err != nil {
+		scan := sync.FullScanContext
+		if c.Query("full") == "1" {
+			scan = sync.RebuildContext
+		}
+		if err := scan(c.Request.Context(), volumeDir); err != nil {
 			c.Header("Cache-Control", handler.CacheControlNoStore)
 			if errors.Is(err, sync.ErrBusy) {
 				log.Printf("[api] 手动同步被拒绝: %v", err)
@@ -99,6 +103,15 @@ func buildRouter(volumeDir string) *gin.Engine {
 	// SPA pages - from embedded FS. HTML is short-lived because it contains
 	// the current content-hashed asset URLs.
 	r.GET("/", func(c *gin.Context) {
+		data, err := renderEmbeddedPage("home.html", assets)
+		if err != nil {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		c.Header("Cache-Control", handler.CacheControlHTML)
+		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
+	})
+	r.GET("/following", func(c *gin.Context) {
 		data, err := renderEmbeddedPage("index.html", assets)
 		if err != nil {
 			c.Status(http.StatusNotFound)

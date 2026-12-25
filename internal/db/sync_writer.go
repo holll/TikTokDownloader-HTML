@@ -7,16 +7,13 @@ import (
 	"TikTokDownloader-HTML/internal/models"
 )
 
-// SyncWriter holds prepared statements for the index rebuild performed by a
-// full sync. Reusing prepared statements avoids reparsing the same INSERT for
-// every user, post and media row while preserving the exact insert order and
-// LastInsertId contract of ReplaceUser/InsertPost/InsertMedia.
+// SyncWriter reuses prepared inserts while rebuilding changed user indexes.
+// Post inserts retain their LastInsertId contract for the associated media rows.
 type SyncWriter struct {
 	tx          *sql.Tx
 	replaceUser *sql.Stmt
 	insertPost  *sql.Stmt
 	insertMedia *sql.Stmt
-	logSync     *sql.Stmt
 }
 
 // NewSyncWriter prepares the sync write statements inside tx. On failure no
@@ -40,10 +37,6 @@ func NewSyncWriter(ctx context.Context, tx *sql.Tx) (*SyncWriter, error) {
 			INSERT INTO media (post_id, type, filename, part)
 			VALUES (?, ?, ?, ?)
 		`},
-		{&w.logSync, `
-			INSERT INTO sync_log (scanned_at, users_count, posts_count)
-			VALUES (datetime('now'), ?, ?)
-		`},
 	}
 	for _, p := range prepares {
 		stmt, err := tx.PrepareContext(ctx, p.query)
@@ -60,7 +53,7 @@ func NewSyncWriter(ctx context.Context, tx *sql.Tx) (*SyncWriter, error) {
 // Commit and Rollback also release the statements owned by the transaction.
 func (w *SyncWriter) Close() error {
 	var firstErr error
-	for _, stmt := range []*sql.Stmt{w.replaceUser, w.insertPost, w.insertMedia, w.logSync} {
+	for _, stmt := range []*sql.Stmt{w.replaceUser, w.insertPost, w.insertMedia} {
 		if stmt == nil {
 			continue
 		}
@@ -93,20 +86,10 @@ func (w *SyncWriter) InsertMedia(ctx context.Context, postID int64, m *models.Me
 	return err
 }
 
-// LogSync records a sync event using the prepared statement.
-func (w *SyncWriter) LogSync(ctx context.Context, usersCount, postsCount int) error {
-	_, err := w.logSync.ExecContext(ctx, usersCount, postsCount)
+// LogScan records totals even when there are no changed index rows.
+func LogScan(ctx context.Context, tx *sql.Tx, usersCount, postsCount int) error {
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO sync_log (scanned_at, users_count, posts_count)
+		VALUES (datetime('now'), ?, ?)`, usersCount, postsCount)
 	return err
-}
-
-// ClearAllContext is the context-aware variant of ClearAll. It deletes the
-// index tables in the same order (media, posts, users) so that foreign-key
-// references never point at a missing parent.
-func ClearAllContext(ctx context.Context, tx *sql.Tx) error {
-	for _, table := range []string{"media", "posts", "users"} {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table); err != nil {
-			return err
-		}
-	}
-	return nil
 }

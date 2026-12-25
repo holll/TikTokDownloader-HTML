@@ -111,10 +111,11 @@ func TestHashedAssetURLsAndHTMLReferences(t *testing.T) {
 	}
 
 	expectedPages := map[string][]string{
-		"/":           {"css/style.css", "css/nav.css", "js/lazy-loader.js", "js/app.js"},
-		"/user/12345": {"css/style.css", "css/nav.css", "js/lazy-loader.js", "js/lightbox.js", "js/app.js"},
-		"/random":     {"css/style.css", "css/nav.css", "css/reel-fixes.css", "js/lazy-loader.js", "js/lightbox.js", "js/app.js", "js/reel.js"},
-		"/timeline":   {"css/style.css", "css/nav.css", "css/reel-fixes.css", "js/lazy-loader.js", "js/lightbox.js", "js/app.js"},
+		"/":           {"css/style.css", "css/nav.css", "css/desktop.css", "css/reel-fixes.css", "js/lazy-loader.js", "js/lightbox.js", "js/app.js", "js/reel.js"},
+		"/following":  {"css/style.css", "css/nav.css", "css/desktop.css", "js/lazy-loader.js", "js/app.js"},
+		"/user/12345": {"css/style.css", "css/nav.css", "css/desktop.css", "js/lazy-loader.js", "js/lightbox.js", "js/app.js"},
+		"/random":     {"css/style.css", "css/nav.css", "css/desktop.css", "css/reel-fixes.css", "js/lazy-loader.js", "js/lightbox.js", "js/app.js", "js/reel.js"},
+		"/timeline":   {"css/style.css", "css/nav.css", "css/desktop.css", "css/reel-fixes.css", "js/lazy-loader.js", "js/lightbox.js", "js/app.js"},
 	}
 	for page, expected := range expectedPages {
 		t.Run("page "+page, func(t *testing.T) {
@@ -163,7 +164,8 @@ func TestHTTPResponseHeadersAndCacheContract(t *testing.T) {
 		wantCache   string
 		contentType string
 	}{
-		{name: "index HTML", method: http.MethodGet, path: "/", wantStatus: http.StatusOK, wantCache: handler.CacheControlHTML, contentType: "text/html"},
+		{name: "home HTML", method: http.MethodGet, path: "/", wantStatus: http.StatusOK, wantCache: handler.CacheControlHTML, contentType: "text/html"},
+		{name: "following HTML", method: http.MethodGet, path: "/following", wantStatus: http.StatusOK, wantCache: handler.CacheControlHTML, contentType: "text/html"},
 		{name: "user HTML", method: http.MethodGet, path: "/user/12345", wantStatus: http.StatusOK, wantCache: handler.CacheControlHTML, contentType: "text/html"},
 		{name: "random HTML", method: http.MethodGet, path: "/random", wantStatus: http.StatusOK, wantCache: handler.CacheControlHTML, contentType: "text/html"},
 		{name: "timeline HTML", method: http.MethodGet, path: "/timeline", wantStatus: http.StatusOK, wantCache: handler.CacheControlHTML, contentType: "text/html"},

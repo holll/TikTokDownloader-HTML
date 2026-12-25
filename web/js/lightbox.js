@@ -12,6 +12,7 @@
   let pinching = false;
   let lbGroup = [], lbIndex = 0;
   let $opener = null;
+  let lbBodyOverflow = "";
 
   /* ── Cached DOM references ──────────────────────────────────── */
   let $lightbox, $content, $counter, $prev, $next, $inner, $close;
@@ -45,6 +46,7 @@
     if ($lightbox.tagName !== "DIALOG") {
       $lightbox.setAttribute("role", "dialog");
       $lightbox.setAttribute("aria-modal", "true");
+      if (!$lightbox.hasAttribute("tabindex")) $lightbox.setAttribute("tabindex", "-1");
     }
     $content  = document.getElementById("lightbox-content");
     $counter  = document.getElementById("lb-counter");
@@ -178,7 +180,7 @@
     if ($inner) $inner.classList.remove("dragging");
     if ($lightbox) $lightbox.classList.remove("active");
     if ($lightbox && $lightbox.tagName !== "DIALOG") {
-      document.body.style.overflow = "";
+      document.body.style.overflow = lbBodyOverflow;
     }
     lbScale = 1; lbX = 0; lbY = 0;
     lbGroup = []; lbIndex = 0;
@@ -203,9 +205,11 @@
     isDragging = false;
     dragMoved = false;
 
+    const wasOpen = isLightboxOpen();
     if (usesNativeDialog()) {
       if (!$lightbox.open) $lightbox.showModal();
     } else {
+      if (!wasOpen) lbBodyOverflow = document.body.style.overflow;
       $lightbox.classList.add("active");
       if ($lightbox.tagName === "DIALOG") {
         $lightbox.setAttribute("open", "");
@@ -214,6 +218,10 @@
       }
     }
     lbShowImage(parseInt(el.dataset.idx, 10) || 0);
+    if (!usesNativeDialog()) {
+      try { ($close || $lightbox).focus({ preventScroll: true }); }
+      catch (e) { try { ($close || $lightbox).focus(); } catch (ignored) {} }
+    }
   };
 
   function restoreFocus() {
@@ -246,7 +254,17 @@
     if (e.target === this) closeLightbox();
   });
 
-  /* Keyboard: Esc 由原生 modal dialog 处理 */
+  function fallbackFocusableElements() {
+    if (!$lightbox) return [];
+    const nodes = $lightbox.querySelectorAll(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    );
+    return Array.prototype.filter.call(nodes, function (node) {
+      return node.getClientRects().length > 0 && node.getAttribute('aria-hidden') !== 'true';
+    });
+  }
+
+  /* Keyboard: Esc 由原生 modal dialog 处理；fallback 需要自行 trap focus */
   document.addEventListener("keydown", function (e) {
     if (!isLightboxOpen()) return;
     if (e.key === "Escape") {
@@ -255,6 +273,25 @@
       lbNavigate(-1);
     } else if (e.key === "ArrowRight") {
       lbNavigate(1);
+    } else if (e.key === "Tab" && !usesNativeDialog()) {
+      const focusables = fallbackFocusableElements();
+      if (!focusables.length) {
+        e.preventDefault();
+        try { $lightbox.focus(); } catch (ignored) {}
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (!$lightbox.contains(document.activeElement)) {
+        e.preventDefault();
+        first.focus();
+      } else if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
     }
   });
 

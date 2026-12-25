@@ -3,31 +3,87 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1.0,viewport-fit=cover">
-<title>抖音作品存档 · 总索引</title>
+<title>关注 · 抖音作品存档</title>
 <link rel="icon" href="/favicon.png">
 <link rel="stylesheet" href="/css/style.css">
 <link rel="stylesheet" href="/css/nav.css">
+<link rel="stylesheet" href="/css/reel-fixes.css">
+<link rel="stylesheet" href="/css/desktop.css" media="(min-width: 1024px)">
 </head>
-<body>
-<nav class="nav-bar" aria-label="主导航">
-  <a href="/" class="nav-item active" aria-current="page">📁 总索引</a>
-  <a href="/random" class="nav-item">🎲 随机推荐</a>
-  <a href="/timeline" class="nav-item">📺 最新动态</a>
-</nav>
-<main class="container">
-  <div class="index-header">
-    <h1>抖音作品存档</h1>
-    <p id="index-meta" role="status"></p>
+<body class="page-following page-feed">
+<dialog id="reel-overlay" aria-label="Reel 全屏浏览" data-reel-auto-open data-reel-feed="timeline">
+  <div id="reel-container"></div>
+  <section class="reel-profile" id="reel-profile" aria-label="作者主页" aria-hidden="true" inert>
+    <div class="reel-profile-scroll" id="reel-profile-scroll">
+      <div class="reel-profile-hero">
+        <div class="reel-profile-cover" id="reel-profile-cover" aria-hidden="true"></div>
+        <button type="button" class="reel-profile-back" id="reel-profile-back" title="返回 Reel" aria-label="返回 Reel">&#8249;</button>
+        <div class="reel-profile-identity">
+          <div class="reel-profile-avatar" id="reel-profile-avatar" aria-hidden="true"></div>
+          <div class="reel-profile-identity-text">
+            <h2 class="reel-profile-name" id="reel-profile-name">作者主页</h2>
+            <p class="reel-profile-id" id="reel-profile-id"></p>
+          </div>
+        </div>
+      </div>
+      <div class="reel-profile-sheet">
+        <div class="reel-profile-stats" id="reel-profile-stats">
+          <div class="reel-profile-stat">
+            <span class="reel-profile-stat-value" id="reel-profile-works-count">--</span>
+            <span class="reel-profile-stat-label">作品</span>
+          </div>
+        </div>
+        <div class="reel-profile-works-head">
+          <h3 class="reel-profile-works-caption" id="reel-profile-works-caption">作品</h3>
+
+        </div>
+        <div class="reel-profile-grid" id="reel-profile-grid"></div>
+         <div class="reel-profile-sentinel" id="reel-profile-sentinel" aria-hidden="true"></div>
+        <p class="reel-profile-status" id="reel-profile-status" role="status" hidden></p>
+        <p class="reel-profile-end" id="reel-profile-end" hidden>已显示全部存档作品</p>
+      </div>
+    </div>
+  </section>
+  <button type="button" id="reel-mute-btn" title="静音切换" aria-label="切换静音">&#128263;</button>
+  <nav class="tab-bar reel-tab-bar" aria-label="主导航">
+    <a href="/" class="tab-item">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+        <path d="M3 10.5 12 3l9 7.5V21a1 1 0 0 1-1 1h-5.5v-7h-5v7H4a1 1 0 0 1-1-1z"/>
+      </svg>
+      <span>首页</span>
+    </a>
+    <a href="/random" class="tab-item">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+        <circle cx="12" cy="12" r="9"/>
+        <path d="M15.5 8.5l-2 5-5 2 2-5z"/>
+      </svg>
+      <span>推荐</span>
+    </a>
+    <a href="/following" class="tab-item">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+        <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>
+        <circle cx="9" cy="7" r="4"/>
+        <path d="M22 21v-2a4 4 0 0 0-3-3.87"/>
+        <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+      </svg>
+      <span>关注</span>
+    </a>
+  </nav>
+
+  <div class="lightbox" id="lightbox">
+    <button type="button" class="lightbox-close" aria-label="关闭预览" onclick="closeLightbox()">&times;</button>
+    <button type="button" class="lightbox-nav lightbox-prev" id="lb-prev" aria-label="上一张" onclick="lbNavigate(-1)">&#8249;</button>
+    <div class="lightbox-inner" id="lightbox-inner"><div id="lightbox-content"></div></div>
+    <button type="button" class="lightbox-nav lightbox-next" id="lb-next" aria-label="下一张" onclick="lbNavigate(1)">&#8250;</button>
+    <div class="lightbox-counter" id="lb-counter"></div>
+    <div class="lightbox-zoom-hint"><span class="lightbox-desktop-hint">滚轮缩放 · 拖拽移动 · 方向键切换</span><span class="lightbox-touch-hint">双指缩放 · 未放大时左右滑动切换</span></div>
   </div>
-  <div class="search-bar">
-    <input type="search" id="search-input" class="search-input" placeholder="搜索用户..." aria-label="搜索用户" oninput="filterUsers()">
-  </div>
-  <p class="list-status" id="list-status" role="status">正在加载用户…</p>
-  <div class="index-grid" id="user-grid"></div>
-</main>
-<div class="footer">Douyin Media Archive</div>
+</dialog>
 <script src="/js/lazy-loader.js"></script>
+<script src="/js/media-utils.js"></script>
+<script src="/js/lightbox.js"></script>
 <script src="/js/app.js"></script>
-<script>document.addEventListener('DOMContentLoaded', loadUsers);</script>
+<script src="/js/reel.js"></script>
+
 </body>
 </html>
