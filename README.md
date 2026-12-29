@@ -134,6 +134,8 @@ export VOLUME_DIR=/path/to/downloads
 
 用 USB 硬盘盒时，建议由系统服务明确依赖媒体卷挂载（例如 systemd 的 `RequiresMountsFor=`）。请勿在盘未挂载、路径只剩空目录时触发同步，否则程序会将该目录视为空归档。
 
+收到 `SIGTERM` 或 `Ctrl+C` 后，服务停止接收新请求，取消后台扫描和预热，并在最多 10 秒内等待既有 HTTP 请求与后台任务收尾。正常收尾后关闭 SQLite；超出期限则记录错误并退出。
+
 ## 管理员后台
 
 默认关闭。公开页面不会显示入口；启用后只在指定地址访问。下面是服务启动时的环境变量示例：
@@ -144,7 +146,7 @@ export ADMIN_PASSWORD='请设置至少 8 位的管理员密码'
 export ADMIN_CDN_ORIGIN='https://cdn.example.com' # 可选；只填 CDN 源地址，不带路径或查询参数
 ```
 
-重启服务，直接打开 `http://127.0.0.1:8080/_archive-ops/`，页面会显示自定义密码登录表单，不使用浏览器原生 Basic 认证。系统只有一个管理员账号，不需要填写用户名；密码至少 8 位。建议通过 SSH 隧道访问本机管理页，或用保留原始 Host 的可信 HTTPS 反向代理；在公网 CDN 上阻断管理路径和 `/api/sync`，不要只靠隐藏路径。口令用权限受限的环境变量文件管理，不要放进 URL、前端或 Git。管理页面和接口均不缓存。
+重启服务，直接打开 `http://127.0.0.1:8080/_archive-ops/`，页面会显示自定义密码登录表单，不使用浏览器原生 Basic 认证。系统只有一个管理员账号，不需要填写用户名；密码至少 8 位。建议通过 SSH 隧道访问本机管理页，或用保留原始 Host 的可信 HTTPS 反向代理；在公网 CDN 上阻断管理路径和 `/api/sync`，不要只靠隐藏路径。口令用权限受限的环境变量文件管理，不要放进 URL、前端或 Git。管理页面和接口均不缓存。后台登录状态只在专用路径下有效，点击「退出登录」会同时撤销服务端会话；重启服务后需重新登录。
 
 - **任务配置**：可修改定时扫描间隔、自动预热间隔和每批 URL 上限；保存后立即生效并写入 SQLite。未保存过时，扫描间隔来自 `--scan-interval`（后台启用时按分钟向上取整、最大 7 天）；后台关闭后仍按原命令行配置。监听地址、媒体盘、数据库位置、管理口令和 CDN 源地址不可在网页上修改。
 - **手动扫描**：提供增量扫描和全量重建，任务在后台运行，可刷新查看状态。原 `/api/sync` 仍可供脚本调用，但后台未开启时返回 `404`，启用时须认证并带专用请求头。下面命令会交互提示输入口令：
@@ -294,6 +296,7 @@ BASE_URL=https://example.com PREHEAT_MEDIA=1 scripts/preheat-cache.sh
 | 变量 | 说明 |
 |------|------|
 | `VOLUME_DIR` | 媒体文件根目录（必填，除非用 `--volume-dir`） |
+| `VOLUME_MARKER` | 可选媒体卷 ID；启用后必须与媒体根目录下 `.tikdownloader-volume` 的单行内容一致 |
 | `DB_PATH` | SQLite 数据库文件路径（默认 `data.db`） |
 | `HOST` | HTTP 监听地址（默认 `127.0.0.1`） |
 | `PORT` | HTTP 服务端口（默认 `8080`） |
@@ -316,6 +319,20 @@ sudo systemctl enable --now tikdownloader.service
 ```
 
 该 unit 不再把媒体目录、监听地址、端口、扫描周期或管理员口令写在 `ExecStart` 中，全部从 `EnvironmentFile` 读取。修改配置后执行 `sudo systemctl restart tikdownloader`。`ADMIN_PASSWORD` 不要提交仓库；如果不需要后台，删除 `ADMIN_PATH` 和 `ADMIN_PASSWORD` 两行即可关闭。
+
+### 外接媒体盘掉线保护
+
+在 N1 等使用外接媒体盘的设备上，建议设置 `VOLUME_MARKER`。先用 `findmnt` 确认媒体根目录确实位于预期的硬盘，再在**实际挂载的盘内**创建标记文件。不要在未挂载时创建，也不要把同一标记复制到裸挂载点或其他盘。
+
+```sh
+findmnt --target /mnt/wd_red/TikTokDownloader
+# 确认输出的 SOURCE 是媒体盘后，才执行下一条：
+printf '%s\n' 'n1-archive' | sudo tee /mnt/wd_red/TikTokDownloader/.tikdownloader-volume >/dev/null
+```
+
+在 systemd 环境配置中加入 `VOLUME_MARKER=n1-archive` 并重启服务。标记必须是小型普通文件，不可用符号链接；ID 为单行，去掉首尾空白后最多 128 字节。不设置或留空时沿用原行为。
+
+启用后，启动、定时、手动扫描以及全量重建都会校验标记。扫描中若发现媒体根目录被替换或标记失效，会放弃本次更新并保留原索引；后台显示「已阻止」，CLI 收到 HTTP 503，服务日志会给出原因。已入库的目录和作品仍可查询，但离线期间媒体本身可能无法播放。重新挂载正确的盘后，手动扫描或等待下一个周期即可恢复，不必重新启动服务。标记正确的空归档仍然可以正常同步。
 
 ### Reel 真机诊断
 

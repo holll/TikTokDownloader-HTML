@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"strings"
 	"testing"
 
@@ -86,7 +87,7 @@ func TestFailedFullScanPreservesReadCache(t *testing.T) {
 	primeReadCache(t)
 	before := db.GetReadCacheStats()
 
-	collectMediaFiles = func(string) ([]*models.MediaFile, error) {
+	collectMediaFiles = func(fs.FS, string) ([]*models.MediaFile, error) {
 		return nil, errors.New("synthetic cache failure")
 	}
 	if err := FullScan(volumeDir); err == nil || !strings.Contains(err.Error(), "synthetic cache failure") {
@@ -119,9 +120,9 @@ func TestCanceledFullScanPreservesReadCache(t *testing.T) {
 	before := db.GetReadCacheStats()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	original := parser.CollectMediaFilesChecked
-	collectMediaFiles = func(dir string) ([]*models.MediaFile, error) {
-		files, err := original(dir)
+	original := parser.CollectMediaFilesFrom
+	collectMediaFiles = func(volumeFS fs.FS, dir string) ([]*models.MediaFile, error) {
+		files, err := original(volumeFS, dir)
 		cancel()
 		return files, err
 	}
@@ -153,13 +154,13 @@ func TestBusyFullScanPreservesReadCache(t *testing.T) {
 	markDirectoryChanged(t, volumeDir, "UID305_戊_发布作品")
 	primeReadCache(t)
 
-	original := parser.CollectMediaFilesChecked
+	original := parser.CollectMediaFilesFrom
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	collectMediaFiles = func(dir string) ([]*models.MediaFile, error) {
+	collectMediaFiles = func(volumeFS fs.FS, dir string) ([]*models.MediaFile, error) {
 		close(entered)
 		<-release
-		return original(dir)
+		return original(volumeFS, dir)
 	}
 
 	done := make(chan error, 1)

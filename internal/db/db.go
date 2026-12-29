@@ -1226,11 +1226,11 @@ func loadDateIndexContext(ctx context.Context, uid string, orderAsc bool) ([]mod
 	return items, nil
 }
 
-// IsEmpty returns true if the users table has no rows.
-func IsEmpty() (bool, error) {
-	var cnt int
-	err := DB.QueryRow("SELECT COUNT(*) FROM users").Scan(&cnt)
-	return cnt == 0, err
+// IsEmptyContext returns true if the users table has no rows.
+func IsEmptyContext(ctx context.Context) (bool, error) {
+	var empty bool
+	err := DB.QueryRowContext(ctx, "SELECT NOT EXISTS (SELECT 1 FROM users)").Scan(&empty)
+	return empty, err
 }
 
 // GetUserDirPath returns the stored dir_path for a given uid.

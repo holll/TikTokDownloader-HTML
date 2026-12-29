@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -214,6 +215,19 @@ func CollectMediaFilesChecked(dirPath string) ([]*models.MediaFile, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseMediaEntries(entries), nil
+}
+
+// CollectMediaFilesFrom reads a user directory from the open archive volume.
+func CollectMediaFilesFrom(volume fs.FS, dirName string) ([]*models.MediaFile, error) {
+	entries, err := fs.ReadDir(volume, dirName)
+	if err != nil {
+		return nil, err
+	}
+	return parseMediaEntries(entries), nil
+}
+
+func parseMediaEntries(entries []fs.DirEntry) []*models.MediaFile {
 	files := make([]*models.MediaFile, 0, len(entries))
 	for _, e := range entries {
 		if e.Type()&os.ModeType != 0 {
@@ -223,7 +237,7 @@ func CollectMediaFilesChecked(dirPath string) ([]*models.MediaFile, error) {
 			files = append(files, mf)
 		}
 	}
-	return files, nil
+	return files
 }
 
 // FindFirstImage returns the filename of the first image in posts

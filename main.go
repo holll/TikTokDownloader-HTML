@@ -11,7 +11,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	gosync "sync"
+	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -113,6 +116,10 @@ func buildRouter(volumeDir string, console *admin.Console) *gin.Engine {
 				return
 			}
 			log.Printf("[api] 手动同步失败: %v", err)
+			if errors.Is(err, sync.ErrVolumeUnavailable) {
+				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "media volume unavailable; existing index preserved"})
+				return
+			}
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "sync failed"})
 			return
 		}
@@ -252,38 +259,15 @@ func main() {
 	}
 	defer db.Close()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	console, err := admin.New(ctx, db.DB, volumeDir, webFS, admin.Config{
 		Path: os.Getenv("ADMIN_PATH"), Password: os.Getenv("ADMIN_PASSWORD"), Token: os.Getenv("ADMIN_TOKEN"),
 		CDNOrigin: os.Getenv("ADMIN_CDN_ORIGIN"), InitialScanInterval: scanInterval,
 	})
 	if err != nil {
 		log.Fatalf("管理后台初始化失败: %v", err)
-	}
-
-	// Run initial sync in background (logs whether DB is empty, then always scans)
-	go sync.RunInitialSync(volumeDir)
-
-	// With the console enabled, persisted settings drive both timers.
-	if console != nil {
-		log.Println("[admin] 专用管理路由已启用，请通过 HTTPS 或本机回环访问")
-		go console.Run()
-	} else if scanInterval > 0 {
-		intv := scanInterval
-		log.Printf("[sync] 定时扫描已启用，间隔 %v", intv)
-		go func() {
-			ticker := time.NewTicker(intv)
-			defer ticker.Stop()
-			for range ticker.C {
-				log.Printf("[sync] 开始定时扫描...")
-				if err := sync.FullScan(volumeDir); err != nil {
-					log.Printf("[sync] 定时扫描失败: %v", err)
-				}
-			}
-		}()
-	} else {
-		log.Println("[sync] 定时扫描已禁用")
 	}
 
 	// ── Start ──────────────────────────────────────────────────
@@ -311,7 +295,81 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
 		log.Fatal(err)
 	}
+	background := func() { runArchiveJobs(ctx, volumeDir, scanInterval, console) }
+	if err := serveArchive(ctx, stop, srv, listener, background, 10*time.Second); err != nil {
+		// An unfinished handler or filesystem operation must not race db.Close.
+		// On the shutdown deadline, let the OS close the remaining resources.
+		log.Fatalf("[server] 服务退出: %v", err)
+	}
+}
+
+func runArchiveJobs(ctx context.Context, volumeDir string, scanInterval time.Duration, console *admin.Console) {
+	if console != nil {
+		log.Println("[admin] 专用管理路由已启用，请通过 HTTPS 或本机回环访问")
+		console.Run()
+		return
+	}
+	var workers gosync.WaitGroup
+	workers.Go(func() { sync.RunInitialSync(ctx, volumeDir) })
+	defer workers.Wait()
+	if scanInterval == 0 {
+		log.Println("[sync] 定时扫描已禁用")
+		return
+	}
+	log.Printf("[sync] 定时扫描已启用，间隔 %v", scanInterval)
+	ticker := time.NewTicker(scanInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := sync.FullScanContext(ctx, volumeDir); err != nil && !errors.Is(err, context.Canceled) {
+				log.Printf("[sync] 定时扫描失败: %v", err)
+			}
+		}
+	}
+}
+
+// serveArchive stops accepting requests, drains HTTP and waits for background
+// jobs within one deadline. Callers can close SQLite only after a clean stop.
+func serveArchive(ctx context.Context, stop context.CancelFunc, srv *http.Server, listener net.Listener, background func(), grace time.Duration) error {
+	serverErr := make(chan error, 1)
+	go func() { serverErr <- srv.Serve(listener) }()
+	backgroundDone := make(chan struct{})
+	go func() {
+		defer close(backgroundDone)
+		background()
+	}()
+
+	var serveErr error
+	serving := true
+	select {
+	case serveErr = <-serverErr:
+		serving = false
+	case <-ctx.Done():
+	}
+	stop()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), grace)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		_ = srv.Close()
+		return fmt.Errorf("等待 HTTP 请求结束: %w", err)
+	}
+	select {
+	case <-backgroundDone:
+	case <-shutdownCtx.Done():
+		return fmt.Errorf("等待后台任务结束: %w", shutdownCtx.Err())
+	}
+	if serving {
+		serveErr = <-serverErr
+	}
+	if errors.Is(serveErr, http.ErrServerClosed) {
+		return nil
+	}
+	return serveErr
 }

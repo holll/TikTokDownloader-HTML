@@ -44,7 +44,13 @@
       <p class="eyebrow">TikTokDownloader / 运维</p>
       <h1>归档管理</h1>
       <p>在这里维护媒体索引、调整任务间隔和预热 CDN。</p>
-      <a class="button refresh" href="{{.Path}}">刷新任务状态</a>
+      <div class="header-actions">
+        <a class="button refresh" href="{{.Path}}">刷新任务状态</a>
+        <form method="post" action="{{.Path}}">
+          <input type="hidden" name="csrf" value="{{.CSRF}}">
+          <button class="button secondary" type="submit" name="action" value="logout">退出登录</button>
+        </form>
+      </div>
     </header>
     {{if .Notice}}
       <p class="notice{{if .Error}} error{{end}}" role="{{if .Error}}alert{{else}}status{{end}}">{{.Notice}}</p>

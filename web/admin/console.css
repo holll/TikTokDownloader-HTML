@@ -62,7 +62,8 @@ p { overflow-wrap: anywhere; }
 .eyebrow, code, small { font-family: "Fira Code", "Cascadia Mono", "SFMono-Regular", monospace; font-variant-numeric: tabular-nums; }
 .eyebrow { color: var(--pressed); font-size: .78rem; font-weight: 700; letter-spacing: .09em; text-transform: uppercase; }
 .page-header .eyebrow { color: var(--header-label); }
-.refresh { position: relative; z-index: 1; margin-block-start: 1.25rem; }
+.header-actions { display: flex; flex-wrap: wrap; gap: .65rem; margin-block-start: 1.25rem; position: relative; z-index: 1; }
+.header-actions form { margin: 0; }
 .button, button { min-block-size: 48px; }
 .dashboard-hero { display: grid; gap: 1.25rem; margin-block-start: 1rem; padding: clamp(1.25rem, 4vw, 2rem); border: 1px solid var(--line); border-radius: 1.25rem; background: var(--paper); box-shadow: 0 .6rem 2rem rgb(var(--shadow) / 8%); }
 .hero-copy h2 { margin-block: .3rem .35rem; font-size: clamp(1.35rem, 4vw, 2rem); line-height: 1.15; }
@@ -120,5 +121,5 @@ summary { width: fit-content; min-height: 48px; padding-block: .75rem; color: va
 @media (hover: hover) { button:not(:disabled):hover, .button:hover { background: var(--pressed); color: #fff; box-shadow: 0 .4rem 1rem rgb(var(--shadow) / 14%); transform: translateY(-1px); } summary:hover { text-decoration: underline; } }
 @media (max-width: 42rem) { .overview-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 30rem) { main { padding-inline: .75rem; } .page-header { border-radius: 1rem; } .overview-grid, .stat-grid { grid-template-columns: 1fr; } .overview-card { min-block-size: auto; } }
-@media (min-width: 46rem) { main { padding-inline: max(2rem, env(safe-area-inset-left, 0px)) max(2rem, env(safe-area-inset-right, 0px)); } .page-header { padding-inline-end: 14rem; } .refresh { position: absolute; inset-block-start: 2rem; inset-inline-end: 2rem; margin-block-start: 0; } section { grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 2rem; } .cache-overview { grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); } }
+@media (min-width: 46rem) { main { padding-inline: max(2rem, env(safe-area-inset-left, 0px)) max(2rem, env(safe-area-inset-right, 0px)); } section { grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 2rem; } .cache-overview { grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; } }

@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -155,7 +156,7 @@ func TestProfileReadFailureRetainsAndRetriesWithoutMediaRescan(t *testing.T) {
 	if err := db.Init(filepath.Join(filepath.Dir(volume), "data # %.db")); err != nil {
 		t.Fatal(err)
 	}
-	collectMediaFiles = func(string) ([]*models.MediaFile, error) {
+	collectMediaFiles = func(fs.FS, string) ([]*models.MediaFile, error) {
 		return nil, errors.New("profile-only retry must not scan media")
 	}
 	if _, err := db.DB.Exec(`CREATE TRIGGER fail_profile_retry BEFORE UPDATE ON user_profiles

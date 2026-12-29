@@ -52,6 +52,8 @@ type Console struct {
 	changed     chan struct{}
 
 	mu       sync.Mutex
+	jobs     sync.WaitGroup // registrations are guarded by mu
+	stopping bool
 	settings db.AdminSettings
 	scanJob  job
 	warmJob  job
@@ -170,8 +172,20 @@ func (a *Console) issueSession(w http.ResponseWriter) {
 	a.sessions[id] = time.Now().Add(a.sessionTTL)
 	a.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{
-		Name: "archive_admin_session", Value: id, Path: "/", MaxAge: int(a.sessionTTL / time.Second),
-		HttpOnly: true, SameSite: http.SameSiteLaxMode,
+		Name: "archive_admin_session", Value: id, Path: a.Path, MaxAge: int(a.sessionTTL / time.Second),
+		HttpOnly: true, SameSite: http.SameSiteStrictMode,
+	})
+}
+
+func (a *Console) clearSession(w http.ResponseWriter, r *http.Request) {
+	if cookie, err := r.Cookie("archive_admin_session"); err == nil {
+		a.mu.Lock()
+		delete(a.sessions, cookie.Value)
+		a.mu.Unlock()
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: "archive_admin_session", Value: "", Path: a.Path, MaxAge: -1,
+		HttpOnly: true, SameSite: http.SameSiteStrictMode,
 	})
 }
 
@@ -273,6 +287,9 @@ func (a *Console) submit(w http.ResponseWriter, r *http.Request) {
 	}
 	redirect := func(notice string) { http.Redirect(w, r, a.Path+"?notice="+notice, http.StatusSeeOther) }
 	switch r.PostForm.Get("action") {
+	case "logout":
+		a.clearSession(w, r)
+		http.Redirect(w, r, a.Path, http.StatusSeeOther)
 	case "settings":
 		scan, e1 := strconv.Atoi(r.PostForm.Get("scan_minutes"))
 		warm, e2 := strconv.Atoi(r.PostForm.Get("warm_minutes"))
@@ -289,7 +306,12 @@ func (a *Console) submit(w http.ResponseWriter, r *http.Request) {
 		}
 		redirect("saved")
 	case "scan", "rebuild":
-		if !a.startScan(r.PostForm.Get("action") == "rebuild") {
+		full := r.PostForm.Get("action") == "rebuild"
+		name := "增量扫描"
+		if full {
+			name = "全量重建"
+		}
+		if !a.startScan(name, full) {
 			a.render(r.Context(), w, http.StatusConflict, "已有管理后台扫描任务正在执行。")
 			return
 		}
@@ -323,10 +345,10 @@ func (a *Console) save(ctx context.Context, s db.AdminSettings) error {
 	return nil
 }
 
-func (a *Console) startScan(full bool) bool {
-	name, scan := "增量扫描", archsync.FullScanContext
+func (a *Console) startScan(name string, full bool) bool {
+	scan := archsync.FullScanContext
 	if full {
-		name, scan = "全量重建", archsync.RebuildContext
+		scan = archsync.RebuildContext
 	}
 	return a.start(&a.scanJob, name, func() (string, string) {
 		if err := scan(a.ctx, a.volume); err != nil {
@@ -334,6 +356,9 @@ func (a *Console) startScan(full bool) bool {
 				return "未执行", "另一次扫描正在运行，请稍后重试。"
 			}
 			log.Printf("[admin] %s失败: %v", name, err)
+			if errors.Is(err, archsync.ErrVolumeUnavailable) {
+				return "已阻止", "媒体卷不可用或标记不匹配，原索引已保留。请检查挂载和 VOLUME_MARKER 后重试。"
+			}
 			return "失败", "扫描未完成，请查看服务日志。"
 		}
 		return "已完成", "媒体索引已更新。"
@@ -369,23 +394,29 @@ func (a *Console) startWarm() bool {
 func (a *Console) start(j *job, name string, run func() (string, string)) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if j.Running || a.ctx.Err() != nil {
+	if a.stopping || j.Running || a.ctx.Err() != nil {
 		return false
 	}
 	*j = job{Running: true, Name: name, Status: "运行中", At: time.Now().Format("2006-01-02 15:04:05 MST")}
-	go func() {
+	a.jobs.Go(func() {
 		status, detail := run()
 		a.mu.Lock()
 		*j = job{Name: name, Status: status, Detail: detail, At: time.Now().Format("2006-01-02 15:04:05 MST")}
 		a.mu.Unlock()
 		log.Printf("[admin] %s %s: %s", name, status, detail)
-	}()
+	})
 	return true
 }
 
-// Run schedules optional scan and warm batches; manual jobs use the same
-// single-job gates as scheduled jobs. Interval changes take effect live.
+// Run starts the initial scan, schedules recurring jobs, and joins in-flight
+// jobs on shutdown. Startup, manual and scheduled scans share the same gate.
 func (a *Console) Run() {
+	defer func() {
+		a.mu.Lock()
+		a.stopping = true
+		a.mu.Unlock()
+		a.jobs.Wait()
+	}()
 	scan, warm := schedulerTimer{}, schedulerTimer{}
 	defer scan.stop()
 	defer warm.stop()
@@ -398,6 +429,7 @@ func (a *Console) Run() {
 			warm.update(s.WarmMinutes)
 		}
 	}
+	a.startScan("启动扫描", false)
 	update()
 	for {
 		select {
@@ -406,7 +438,7 @@ func (a *Console) Run() {
 		case <-a.changed:
 			update()
 		case <-scan.tick:
-			a.startScan(false)
+			a.startScan("定时扫描", false)
 			scan.reset()
 		case <-warm.tick:
 			a.startWarm()

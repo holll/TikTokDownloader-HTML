@@ -326,9 +326,11 @@
 }
 ```
 
-**并发**：同一时间只允许一个全量扫描（启动扫描、定时扫描和手动触发共用同一把锁）。已有扫描进行中时立即返回 `409`，响应为 `{"error":"sync already in progress"}`；其他失败返回 `500`，响应为 `{"error":"sync failed"}`。`200` / `409` / `500` 均为 JSON 响应。
+**并发**：启动扫描、定时扫描和手动触发共用同一把锁。已有扫描进行中时立即返回 `409`，响应为 `{"error":"sync already in progress"}`。
 
-**重复 UID**：若 `VolumeDir` 下有两个用户目录声称同一数字 UID，UID 到媒体目录的映射存在歧义，扫描会被拒绝并保留旧索引；通过本接口触发时返回 `500`（`{"error":"sync failed"}`），不会清空或覆盖现有数据。
+**媒体卷保护**：启用 [VOLUME_MARKER](../README.md#外接媒体盘掉线保护) 后，媒体卷不可用、扫描期间被替换或标记失效时，返回 `503` 和 `{"error":"media volume unavailable; existing index preserved"}`。保护同样适用于 `full=1`；其他扫描失败返回 `500` 和 `{"error":"sync failed"}`。
+
+**重复 UID**：同一数字 UID 对应多个目录时，选择目录修改时间最新者；时间相同则保留按目录名字母序最先遇到的目录，并记录警告。
 
 **跨站请求**：来自跨站浏览器的 `POST /api/sync` 会被 Go 标准库的跨源保护拒绝（CSRF 防护），返回 `403`，该响应是标准的非 JSON 保护响应，不是本接口的 JSON 错误格式；同源请求与非浏览器客户端不受此限制。该 `403` 同样带有统一安全响应头与 `Cache-Control: private, no-store`。
 
@@ -370,8 +372,9 @@ API 在出错时返回 JSON 格式的 HTTP 错误：
 | 404 | 媒体未登记、UID/文件名非法、文件不存在，或页面不存在 |
 | 403 | 跨站浏览器 `POST /api/sync` 被标准跨源保护拒绝（非 JSON 标准保护响应） |
 | 405 | 路由存在但方法不允许（例如 `POST /api/users`），响应不缓存 |
-| 409 | 已有全量扫描在进行，手动同步被拒绝（JSON） |
-| 500 | 数据库/文件系统错误、重复 UID 导致扫描被拒绝，或同步失败（JSON） |
+| 409 | 已有扫描在进行，手动同步被拒绝（JSON） |
+| 500 | 数据库/文件系统错误，或其他同步失败（JSON） |
+| 503 | 启用了媒体卷保护，当前卷或标记无法通过校验（JSON） |
 
 所有上述响应（含错误响应）均带安全响应头：`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`X-Frame-Options: DENY`、`Content-Security-Policy: frame-ancestors 'none'`、`Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()`；不返回 `Server` 版本信息。默认缓存策略为 `private, no-store`，错误响应绝不会被设置为公共缓存。
 

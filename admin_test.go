@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -19,6 +20,7 @@ import (
 func TestAdminConsoleProtectionAndScan(t *testing.T) {
 	const password = "test-only-password"
 	const path = "/_local-archive"
+	t.Setenv("VOLUME_MARKER", "")
 	public := newTestHTTPHandler(t)
 	request := func(h http.Handler, method, target string, cookie *http.Cookie, data url.Values, headers map[string]string) *httptest.ResponseRecorder {
 		t.Helper()
@@ -45,7 +47,9 @@ func TestAdminConsoleProtectionAndScan(t *testing.T) {
 			t.Fatalf("disabled %s status=%d", route, w.Code)
 		}
 	}
-	c, err := admin.New(t.Context(), db.DB, handler.VolumeDir, webFS, admin.Config{
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c, err := admin.New(ctx, db.DB, handler.VolumeDir, webFS, admin.Config{
 		Path: path, Password: password, InitialScanInterval: 30 * time.Minute,
 	})
 	if err != nil {
@@ -71,7 +75,7 @@ func TestAdminConsoleProtectionAndScan(t *testing.T) {
 		t.Fatalf("login status=%d body=%s", logged.Code, logged.Body.String())
 	}
 	setCookie := logged.Result().Cookies()
-	if len(setCookie) != 1 || setCookie[0].Name != "archive_admin_session" {
+	if len(setCookie) != 1 || setCookie[0].Name != "archive_admin_session" || setCookie[0].Path != c.Path || setCookie[0].SameSite != http.SameSiteStrictMode || !setCookie[0].HttpOnly {
 		t.Fatalf("login cookies=%v", setCookie)
 	}
 	cookie := setCookie[0]
@@ -142,5 +146,43 @@ func TestAdminConsoleProtectionAndScan(t *testing.T) {
 	var posts int
 	if err := db.DB.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM posts WHERE uid='42'").Scan(&posts); err != nil || posts != 1 {
 		t.Fatalf("posts after admin scan=%d, %v", posts, err)
+	}
+	t.Setenv("VOLUME_MARKER", "protected-volume")
+	cliHeaders := map[string]string{"X-Archive-CLI": "1", "Authorization": "Bearer " + password}
+	if w := request(h, http.MethodPost, "/api/sync?full=1", nil, nil, cliHeaders); w.Code != http.StatusServiceUnavailable ||
+		!strings.Contains(w.Body.String(), "existing index preserved") || w.Header().Get("Cache-Control") != handler.CacheControlNoStore {
+		t.Fatalf("offline CLI scan status=%d body=%s headers=%v", w.Code, w.Body.String(), w.Header())
+	}
+	if w := request(h, http.MethodGet, "/api/users", nil, nil, nil); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"uid":"42"`) {
+		t.Fatalf("offline archive did not serve previous index: %d %s", w.Code, w.Body.String())
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.Run()
+	}()
+	defer func() { cancel(); <-done }()
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		p = request(h, http.MethodGet, c.Path, cookie, nil, nil)
+		if strings.Contains(p.Body.String(), "启动扫描 · 已阻止") && strings.Contains(p.Body.String(), "原索引已保留") {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("startup guard was not visible in the admin console: %s", p.Body.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if w := request(h, http.MethodPost, c.Path, cookie, url.Values{"action": {"logout"}}, nil); w.Code != http.StatusForbidden || w.Header().Get("Set-Cookie") != "" {
+		t.Fatalf("logout without CSRF: status=%d", w.Code)
+	}
+	logout := request(h, http.MethodPost, c.Path, cookie, url.Values{"action": {"logout"}, "csrf": {csrf[1]}}, nil)
+	cleared := logout.Result().Cookies()
+	if logout.Code != http.StatusSeeOther || len(cleared) != 1 || cleared[0].Name != cookie.Name || cleared[0].Path != cookie.Path || cleared[0].MaxAge >= 0 {
+		t.Fatalf("logout response=%d headers=%v", logout.Code, logout.Header())
+	}
+	if loggedOut := request(h, http.MethodGet, c.Path, cookie, nil, nil); loggedOut.Code != http.StatusOK || !strings.Contains(loggedOut.Body.String(), "管理员登录") {
+		t.Fatalf("logout did not revoke session: status=%d", loggedOut.Code)
 	}
 }

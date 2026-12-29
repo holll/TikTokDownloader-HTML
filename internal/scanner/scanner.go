@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -54,15 +55,22 @@ func ScanUsers(volumeDir string) ([]UserInfo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve volume directory %q: %w", volumeDir, err)
 	}
-	entries, err := os.ReadDir(volumeDir)
+	volume, err := os.OpenRoot(volumeDir)
+	if err != nil {
+		return nil, err
+	}
+	defer volume.Close()
+	return ScanUsersRoot(volume, volumeDir)
+}
+
+// ScanUsersRoot enumerates the open volume, using absDir only for stored paths.
+func ScanUsersRoot(volume *os.Root, absDir string) ([]UserInfo, error) {
+	entries, err := fs.ReadDir(volume.FS(), ".")
 	if err != nil {
 		return nil, err
 	}
 
-	// Sort for deterministic output and deterministic tie-breaking.
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Name() < entries[j].Name()
-	})
+	// fs.ReadDir returns entries sorted by name for deterministic tie-breaking.
 
 	var users []UserInfo
 	seenUID := make(map[string]int)
@@ -75,7 +83,7 @@ func ScanUsers(volumeDir string) ([]UserInfo, error) {
 		if !ok {
 			continue
 		}
-		info, err := entry.Info()
+		info, err := volume.Lstat(name)
 		if err != nil {
 			return nil, fmt.Errorf("stat user directory %q: %w", name, err)
 		}
@@ -87,7 +95,7 @@ func ScanUsers(volumeDir string) ([]UserInfo, error) {
 			UID:      uid,
 			Nickname: nickname,
 			DirName:  name,
-			DirPath:  filepath.Join(volumeDir, name),
+			DirPath:  filepath.Join(absDir, name),
 			ModTime:  candidateTime,
 		}
 		previousIndex, duplicate := seenUID[uid]

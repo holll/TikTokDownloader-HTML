@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +18,7 @@ import (
 
 func setupSyncEnv(t *testing.T) (volumeDir string) {
 	t.Helper()
+	t.Setenv("VOLUME_MARKER", "")
 	root := t.TempDir()
 	volumeDir = filepath.Join(root, "volume # %")
 	if err := os.MkdirAll(volumeDir, 0o755); err != nil {
@@ -102,7 +104,7 @@ func TestFullScanReadErrorRollsBackOldIndex(t *testing.T) {
 	}
 
 	markDirectoryChanged(t, volumeDir, "UID7_丙_发布作品")
-	collectMediaFiles = func(string) ([]*models.MediaFile, error) {
+	collectMediaFiles = func(fs.FS, string) ([]*models.MediaFile, error) {
 		return nil, errors.New("synthetic directory read failure")
 	}
 	if err := FullScan(volumeDir); err == nil || !strings.Contains(err.Error(), "synthetic directory read failure") {
@@ -119,13 +121,13 @@ func TestFullScanBusyAndEmptyVolume(t *testing.T) {
 	volumeDir := setupSyncEnv(t)
 	writeUserDir(t, volumeDir, "UID9_丁_发布作品", "2026-03-03 10.00.00-图集-丁-图片.png")
 
-	original := parser.CollectMediaFilesChecked
+	original := parser.CollectMediaFilesFrom
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	collectMediaFiles = func(dir string) ([]*models.MediaFile, error) {
+	collectMediaFiles = func(volumeFS fs.FS, dir string) ([]*models.MediaFile, error) {
 		close(entered)
 		<-release
-		return original(dir)
+		return original(volumeFS, dir)
 	}
 
 	done := make(chan error, 1)
@@ -163,15 +165,15 @@ func TestFullScanCollectsMediaOutsideWriteTransaction(t *testing.T) {
 	if _, err := db.DB.Exec("CREATE TABLE write_probe (value INT)"); err != nil {
 		t.Fatal(err)
 	}
-	original := parser.CollectMediaFilesChecked
-	collectMediaFiles = func(dir string) ([]*models.MediaFile, error) {
+	original := parser.CollectMediaFilesFrom
+	collectMediaFiles = func(volumeFS fs.FS, dir string) ([]*models.MediaFile, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		if _, err := db.DB.ExecContext(ctx,
 			"INSERT INTO write_probe VALUES (1)"); err != nil {
 			t.Errorf("write probe during directory read failed (directory read appears to be inside the write transaction): %v", err)
 		}
-		return original(dir)
+		return original(volumeFS, dir)
 	}
 	if err := FullScan(volumeDir); err != nil {
 		t.Fatalf("FullScan: %v", err)
@@ -203,9 +205,9 @@ func TestFullScanContextCanceledBeforeWritePreservesOldIndex(t *testing.T) {
 	markDirectoryChanged(t, volumeDir, "UID13_庚_发布作品")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	original := parser.CollectMediaFilesChecked
-	collectMediaFiles = func(dir string) ([]*models.MediaFile, error) {
-		files, err := original(dir)
+	original := parser.CollectMediaFilesFrom
+	collectMediaFiles = func(volumeFS fs.FS, dir string) ([]*models.MediaFile, error) {
+		files, err := original(volumeFS, dir)
 		cancel()
 		return files, err
 	}
@@ -293,11 +295,11 @@ func TestScanKeepsUnchangedRowsAcrossReopen(t *testing.T) {
 		BEGIN SELECT RAISE(ABORT, 'unchanged index was rewritten'); END`); err != nil {
 		t.Fatal(err)
 	}
-	collectMediaFiles = func(path string) ([]*models.MediaFile, error) {
+	collectMediaFiles = func(volumeFS fs.FS, path string) ([]*models.MediaFile, error) {
 		if filepath.Base(path) != second {
 			return nil, fmt.Errorf("unexpected directory read: %s", path)
 		}
-		return parser.CollectMediaFilesChecked(path)
+		return parser.CollectMediaFilesFrom(volumeFS, path)
 	}
 	if err := FullScan(volumeDir); err != nil {
 		t.Fatal(err)
@@ -384,9 +386,9 @@ func TestRedundantIndexMigrationPreservesIncrementalScan(t *testing.T) {
 		t.Fatal(err)
 	}
 	reads := 0
-	collectMediaFiles = func(path string) ([]*models.MediaFile, error) {
+	collectMediaFiles = func(volumeFS fs.FS, path string) ([]*models.MediaFile, error) {
 		reads++
-		return parser.CollectMediaFilesChecked(path)
+		return parser.CollectMediaFilesFrom(volumeFS, path)
 	}
 	if err := FullScan(volume); err != nil {
 		t.Fatal(err)
@@ -424,9 +426,9 @@ func TestScanRebuildsLegacyIndexWithoutTrustingJSON(t *testing.T) {
 		t.Fatalf("migration changed existing index: %d/%d/%d", u, p, m)
 	}
 	reads := 0
-	collectMediaFiles = func(path string) ([]*models.MediaFile, error) {
+	collectMediaFiles = func(volumeFS fs.FS, path string) ([]*models.MediaFile, error) {
 		reads++
-		return parser.CollectMediaFilesChecked(path)
+		return parser.CollectMediaFilesFrom(volumeFS, path)
 	}
 	if err := FullScan(volume); err != nil {
 		t.Fatal(err)

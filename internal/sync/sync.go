@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 	gosync "sync"
 	"time"
 
@@ -23,7 +25,7 @@ var scanMu gosync.Mutex
 
 // Tests can inject directory/profile read failures and cancellation here.
 var (
-	collectMediaFiles = parser.CollectMediaFilesChecked
+	collectMediaFiles = parser.CollectMediaFilesFrom
 	readProfile       = scanner.ReadProfile
 )
 
@@ -66,6 +68,33 @@ func scan(ctx context.Context, volumeDir string, force bool) error {
 	defer scanMu.Unlock()
 
 	started := time.Now()
+	configuredMarker := os.Getenv("VOLUME_MARKER")
+	marker := strings.TrimSpace(configuredMarker)
+	if configuredMarker != "" && (marker == "" || len(marker) > maxMarkerIDBytes || strings.ContainsAny(marker, "\r\n\x00")) {
+		return fmt.Errorf("%w: VOLUME_MARKER must be a non-empty single-line ID of at most %d bytes", ErrVolumeUnavailable, maxMarkerIDBytes)
+	}
+	volumeDir, err := filepath.Abs(volumeDir)
+	if err != nil {
+		return fmt.Errorf("resolve archive root: %w", err)
+	}
+	volume, err := os.OpenRoot(volumeDir)
+	if err != nil {
+		if marker != "" {
+			return fmt.Errorf("%w: cannot open archive root: %v", ErrVolumeUnavailable, err)
+		}
+		return fmt.Errorf("open archive root: %w", err)
+	}
+	defer volume.Close()
+	var volumeInfo os.FileInfo
+	if marker != "" {
+		if err := verifyVolumeMarker(volume, marker); err != nil {
+			return err
+		}
+		volumeInfo, err = volume.Stat(".")
+		if err != nil {
+			return fmt.Errorf("%w: cannot stat archive root: %v", ErrVolumeUnavailable, err)
+		}
+	}
 	d := db.DB
 	const revisionQuery = "SELECT COALESCE(MAX(id), 0) FROM sync_log"
 	var revision int64
@@ -78,17 +107,12 @@ func scan(ctx context.Context, volumeDir string, force bool) error {
 	}
 
 	usersStarted := time.Now()
-	users, err := scanner.ScanUsers(volumeDir)
+	users, err := scanner.ScanUsersRoot(volume, volumeDir)
 	usersDuration := time.Since(usersStarted)
 	if err != nil {
 		return fmt.Errorf("scan user directories (old index preserved): %w", err)
 	}
-
-	volume, err := os.OpenRoot(volumeDir)
-	if err != nil {
-		return fmt.Errorf("open archive root: %w", err)
-	}
-	defer volume.Close()
+	volumeFS := volume.FS()
 
 	// Cache hits use only metadata from directory enumeration, except for a
 	// pending profile retry. Keep filesystem reads outside SQLite's write lock.
@@ -111,7 +135,7 @@ func scan(ctx context.Context, volumeDir string, force bool) error {
 		}
 		p := scanUser{user: u, sameDir: sameDir, rebuild: rebuild, state: old}
 		if rebuild {
-			files, err := collectMediaFiles(u.DirPath)
+			files, err := collectMediaFiles(volumeFS, u.DirName)
 			if err != nil {
 				return fmt.Errorf("read user directory %q: %w", u.DirName, err)
 			}
@@ -129,7 +153,7 @@ func scan(ctx context.Context, volumeDir string, force bool) error {
 		if err != nil {
 			log.Printf("[sync] WARN 读取用户 %s 的 profile.json: %v (重试: %t)", u.UID, err, p.state.ProfileRetry)
 		}
-		info, err := os.Lstat(u.DirPath)
+		info, err := volume.Lstat(u.DirName)
 		if err != nil {
 			return fmt.Errorf("verify user directory %q: %w", u.DirName, err)
 		}
@@ -149,6 +173,11 @@ func scan(ctx context.Context, volumeDir string, force bool) error {
 	sort.Strings(deleted)
 	plansDuration := time.Since(plansStarted)
 
+	if volumeInfo != nil {
+		if err := verifyCurrentVolume(volumeDir, volumeInfo, marker); err != nil {
+			return err
+		}
+	}
 	dbStarted := time.Now()
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
@@ -230,6 +259,11 @@ func scan(ctx context.Context, volumeDir string, force bool) error {
 	if err := db.LogScan(ctx, tx, len(users), totalPosts); err != nil {
 		return err
 	}
+	if volumeInfo != nil {
+		if err := verifyCurrentVolume(volumeDir, volumeInfo, marker); err != nil {
+			return err
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -248,8 +282,11 @@ func scan(ctx context.Context, volumeDir string, force bool) error {
 }
 
 // RunInitialSync reconciles the volume at startup, even when the DB has data.
-func RunInitialSync(volumeDir string) {
-	empty, err := db.IsEmpty()
+func RunInitialSync(ctx context.Context, volumeDir string) {
+	empty, err := db.IsEmptyContext(ctx)
+	if errors.Is(err, context.Canceled) {
+		return
+	}
 	if err != nil {
 		log.Printf("[sync] 检查数据库失败: %v", err)
 		return
@@ -259,7 +296,7 @@ func RunInitialSync(volumeDir string) {
 	} else {
 		log.Println("[sync] 数据库已有数据，执行后台同步...")
 	}
-	if err := FullScan(volumeDir); err != nil {
+	if err := FullScanContext(ctx, volumeDir); err != nil && !errors.Is(err, context.Canceled) {
 		log.Printf("[sync] 扫描失败: %v", err)
 	}
 }
