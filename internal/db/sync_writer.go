@@ -25,8 +25,10 @@ func NewSyncWriter(ctx context.Context, tx *sql.Tx) (*SyncWriter, error) {
 		query string
 	}{
 		{&w.replaceUser, `
-			INSERT OR REPLACE INTO users (uid, nickname, dir_name, dir_path)
+			INSERT INTO users (uid, nickname, dir_name, dir_path)
 			VALUES (?, ?, ?, ?)
+			ON CONFLICT(uid) DO UPDATE SET nickname = excluded.nickname,
+				dir_name = excluded.dir_name, dir_path = excluded.dir_path
 		`},
 		{&w.insertPost, `
 			INSERT INTO posts (uid, aweme_id, create_time, create_time_display,

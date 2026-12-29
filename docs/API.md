@@ -17,11 +17,32 @@
 
 ---
 
+## 版本诊断
+
+### `GET /api/version`
+
+返回当前提供 HTTP 响应的二进制版本，不读取归档或数据库，也不会请求 GitHub。响应带 `Cache-Control: private, no-store`。如果 CDN 有强制缓存规则，应对该路径设置绕过缓存，以免看到旧实例的版本。
+
+```json
+{
+  "version": "v1.2.1",
+  "build_time": "2026-12-27T03:25:00Z",
+  "commit": "03df6fd228640287e8a52ff935cc82e116154781",
+  "dirty": false
+}
+```
+
+- `version`：发布构建的 Git 标签，或本地构建描述；未注入时为 `dev`。
+- `build_time`：UTC RFC 3339 构建时间。普通 `go build` 未注入时为 `null`，不会以提交时间或服务启动时间代替。
+- `commit`、`dirty`：Go 编译器记录的提交 ID 和工作树是否有未提交改动；没有 Git 元数据时省略。
+
+---
+
 ## 1. 用户列表
 
 ### `GET /api/users`
 
-返回所有用户的基本信息（昵称、作品数、首图缩略图）。
+返回所有用户的基本信息（昵称、作品数、可选 CDN 头像和首图缩略图）。
 
 **请求参数**：无
 
@@ -50,7 +71,8 @@
 | `uid` | string | 用户 UID |
 | `nickname` | string | 昵称 |
 | `post_count` | int | 作品总数 |
-| `first_thumb` | string? | 首张图片缩略图 URL（可缺省） |
+| `avatar_url` | string? | 来自归档 `profile.json` 的 HTTPS 头像 CDN URL，由浏览器直连 |
+| `first_thumb` | string? | 首张图片缩略图 URL（可缺省，关注页头像缺失或加载失败时用作回退） |
 
 ---
 
@@ -126,8 +148,9 @@
 | `media_type_cn` | string | `视频` / `图集` / `实况` |
 | `media` | Media[] | 媒体列表 |
 | `media_count` | int | 媒体数量 |
-| `uid` | string? | 用户 UID（Feed 流专属） |
-| `nickname` | string? | 用户昵称（Feed 流专属） |
+| `uid` | string? | 作者 UID |
+| `nickname` | string? | 作者昵称 |
+| `avatar_url` | string? | 作者资料中的 HTTPS 头像 CDN URL；缺失或加载失败时，Reel 使用昵称首字作为占位 |
 
 **Media 对象**：
 
@@ -289,9 +312,11 @@
 
 ### `POST /api/sync`
 
-触发一次全量文件扫描并更新数据库。扫描在同一事务中替换索引，失败时保留旧索引。
+触发一次增量扫描并更新数据库；`?full=1` 强制重建索引。索引写入使用单一事务，失败时保留旧索引。
 
-**请求参数**：无（请求体可为空）
+**认证**：后台未启用时返回 `404`。启用后，浏览器管理页使用自定义密码登录表单（只有一个管理员账号，不填写用户名，密码至少 8 位），不使用 HTTP Basic；未登录返回 `401`。CLI 需发送 `Authorization: Bearer $ADMIN_PASSWORD` 和 `X-Archive-CLI: 1`，缺少该头返回 `403`。浏览器管理表单不调用本接口。
+
+**请求参数**：可选查询参数 `full=1`；请求体可为空。
 
 **响应示例**：
 
@@ -307,7 +332,7 @@
 
 **跨站请求**：来自跨站浏览器的 `POST /api/sync` 会被 Go 标准库的跨源保护拒绝（CSRF 防护），返回 `403`，该响应是标准的非 JSON 保护响应，不是本接口的 JSON 错误格式；同源请求与非浏览器客户端不受此限制。该 `403` 同样带有统一安全响应头与 `Cache-Control: private, no-store`。
 
-**缓存**：`POST /api/sync` 的成功/错误响应（`200`/`409`/`500`，以及上述 `403`）一律 `Cache-Control: private, no-store`，不应被 CDN 公共缓存。
+**缓存**：`POST /api/sync` 以及独立的管理页和管理表单在所有状态下均使用 `Cache-Control: private, no-store`。管理入口和部署示例见[管理员后台](../README.md#管理员后台)。
 
 ---
 
@@ -316,8 +341,9 @@
 | 路径 | 返回内容 |
 |------|---------|
 | `GET /` | 首页（`web/home.html`，按时间排序的全屏 Reel） |
-| `GET /following` | 关注页（`web/index.html`，全部用户卡片网格） |
-| `GET /user/:uid` | 用户作品页（`web/user.html`） |
+| `GET /following` | 关注页（`web/index.html`，可搜索的存档作者目录，点选后打开作者主页） |
+| `GET /user/:uid?view=profile` | 直接打开用户主页，显示作者资料和作品网格 |
+| `GET /user/:uid` | 用户作品 Reel（`web/user.html`） |
 | `GET /random` | 推荐页（`web/random.html`，随机排序的全屏 Reel） |
 | `GET /timeline` | 最新动态页（`web/timeline.html`，旧列表页） |
 

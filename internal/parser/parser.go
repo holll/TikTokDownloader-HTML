@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,6 +45,15 @@ func ParseFilename(filename string) *models.MediaFile {
 	}
 
 	stem := strings.TrimSuffix(filename, filepath.Ext(filename))
+	var coverKind string
+	// The producer writes explicitly named sidecars only for video posts.
+	if i := strings.Index(stem, "-视频-"); i == len("2006-01-02 15.04.05") {
+		if strings.HasSuffix(stem, ".cover") && ext != ".mp4" && ext != ".mov" {
+			stem, coverKind = strings.TrimSuffix(stem, ".cover"), "cover"
+		} else if ext == ".webp" && strings.HasSuffix(stem, ".motion") {
+			stem, coverKind = strings.TrimSuffix(stem, ".motion"), "motion"
+		}
+	}
 
 	// Extract optional part number suffix: _N
 	part := 1
@@ -89,6 +99,7 @@ func ParseFilename(filename string) *models.MediaFile {
 		Part:        part,
 		Ext:         ext,
 		Filename:    filename,
+		CoverKind:   coverKind,
 	}
 }
 
@@ -125,16 +136,29 @@ func GroupPosts(files []*models.MediaFile) []models.Post {
 		})
 
 		media := make([]models.Media, 0, len(group))
+		var mainVideo, content bool
 		for _, f := range group {
 			mt := "image"
-			if f.Ext == ".mp4" || f.Ext == ".mov" {
+			switch {
+			case f.CoverKind != "":
+				mt = f.CoverKind
+			case f.Ext == ".mp4" || f.Ext == ".mov":
 				mt = "video"
+				mainVideo, content = true, true
+			default:
+				content = true
 			}
 			media = append(media, models.Media{
 				Type:     mt,
 				Filename: f.Filename,
 				Part:     f.Part,
 			})
+		}
+		if !content {
+			continue // a cover by itself is not a post
+		}
+		if !mainVideo {
+			media = slices.DeleteFunc(media, func(m models.Media) bool { return m.Type == "cover" || m.Type == "motion" })
 		}
 
 		first := group[0]

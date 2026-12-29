@@ -1,0 +1,22 @@
+[Unit]
+Description=TikTokDownloader HTML Service
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/mnt/wd_red/TikTokDownloader
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/TikTokDownloader-HTML
+EnvironmentFile=/etc/tikdownloader/tikdownloader.env
+ExecStart=/opt/TikTokDownloader-HTML/tikdownloader
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=tikdownloader
+
+[Install]
+WantedBy=multi-user.target

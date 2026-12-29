@@ -190,6 +190,11 @@ func migrateTx(ctx context.Context, d *sql.DB) error {
 		dir_path TEXT NOT NULL
 	);
 
+	CREATE TABLE IF NOT EXISTS user_profiles (
+		uid  TEXT PRIMARY KEY REFERENCES users(uid) ON DELETE CASCADE,
+		data TEXT NOT NULL
+	);
+
 	CREATE TABLE IF NOT EXISTS posts (
 		id                 INTEGER PRIMARY KEY AUTOINCREMENT,
 		uid                TEXT    NOT NULL,
@@ -211,15 +216,13 @@ func migrateTx(ctx context.Context, d *sql.DB) error {
 		FOREIGN KEY (post_id) REFERENCES posts(id)
 	);
 
-	CREATE INDEX IF NOT EXISTS idx_posts_uid          ON posts(uid);
-	CREATE INDEX IF NOT EXISTS idx_posts_time         ON posts(uid, create_time DESC);
+	CREATE INDEX IF NOT EXISTS idx_posts_uid ON posts(uid);
+	-- Keep the id tie-breaker in both sort indexes for stable pagination.
 	CREATE INDEX IF NOT EXISTS idx_posts_uid_created_id ON posts(uid, create_time DESC, id DESC);
-	CREATE INDEX IF NOT EXISTS idx_posts_create_time  ON posts(create_time DESC);
-	-- The timeline orders cross-user posts by (create_time, id). A single
-	-- create_time index still needs a temp B-tree to break equal-timestamp
-	-- ties, so keep the full ORDER BY key in one composite index.
-	CREATE INDEX IF NOT EXISTS idx_posts_create_time_id
-		ON posts(create_time DESC, id DESC);
+	CREATE INDEX IF NOT EXISTS idx_posts_create_time_id ON posts(create_time DESC, id DESC);
+	-- Retire the shorter prefixes on existing databases; no rows need rebuilding.
+	DROP INDEX IF EXISTS idx_posts_time;
+	DROP INDEX IF EXISTS idx_posts_create_time;
 	-- Date-index groups a user's posts by the YYYY-MM-DD prefix. The covering
 	-- expression index keeps GROUP BY in index order (no temp B-tree for the
 	-- grouping and no table read), but it still has to visit one index entry
@@ -239,6 +242,24 @@ func migrateTx(ctx context.Context, d *sql.DB) error {
 	CREATE INDEX IF NOT EXISTS idx_media_image
 		ON media(post_id, part, id) WHERE type = 'image';
 
+	CREATE TABLE IF NOT EXISTS admin_settings (
+		id INTEGER PRIMARY KEY CHECK (id = 1),
+		scan_minutes INTEGER NOT NULL,
+		warm_minutes INTEGER NOT NULL,
+		warm_batch INTEGER NOT NULL
+	);
+
+	-- Key by canonical CDN origin and the exact /media URL components, not
+	-- media.id: a full scan replaces the media rows and their IDs.
+	CREATE TABLE IF NOT EXISTS cdn_warm_state (
+		origin TEXT NOT NULL,
+		uid TEXT NOT NULL,
+		filename TEXT NOT NULL,
+		succeeded_at INTEGER NOT NULL,
+		retry_after INTEGER NOT NULL,
+		PRIMARY KEY (origin, uid, filename)
+	) WITHOUT ROWID;
+
 	CREATE TABLE IF NOT EXISTS sync_log (
 		id          INTEGER PRIMARY KEY AUTOINCREMENT,
 		scanned_at  TEXT    NOT NULL,
@@ -254,7 +275,8 @@ func migrateTx(ctx context.Context, d *sql.DB) error {
 		dir_mtime_ns INTEGER NOT NULL,
 		version      INTEGER NOT NULL,
 		posts_count  INTEGER NOT NULL,
-		media_files  INTEGER NOT NULL
+		media_files  INTEGER NOT NULL,
+		profile_retry INTEGER NOT NULL DEFAULT 0
 	);
 	`
 	tx, err := d.BeginTx(ctx, nil)
@@ -277,6 +299,15 @@ func migrateTx(ctx context.Context, d *sql.DB) error {
 		}
 		if err := backfillUserDirName(ctx, tx); err != nil {
 			return fmt.Errorf("backfill users.dir_name: %w", err)
+		}
+	}
+	hasProfileRetry, err := tableHasColumn(ctx, tx, "scan_index_state", "profile_retry")
+	if err != nil {
+		return fmt.Errorf("inspect scan_index_state schema: %w", err)
+	}
+	if !hasProfileRetry {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE scan_index_state ADD COLUMN profile_retry INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return fmt.Errorf("add scan_index_state.profile_retry: %w", err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -418,6 +449,45 @@ func fetchMedia(ctx context.Context, tx *sql.Tx, postIDs []int64, add func(postI
 	return rows.Err()
 }
 
+// finishPostMedia exposes only covers whose full stem identifies a video.
+// Cover rows stay in SQLite so /media applies the normal registration checks.
+func finishPostMedia(p *models.Post) {
+	type covers struct{ poster, motion string }
+	var byStem map[string]covers
+	content := p.Media[:0]
+	for _, m := range p.Media {
+		if m.Type != "cover" && m.Type != "motion" {
+			content = append(content, m)
+			continue
+		}
+		stem := strings.TrimSuffix(m.Filename, filepath.Ext(m.Filename))
+		stem, ok := strings.CutSuffix(stem, "."+m.Type)
+		if !ok {
+			continue
+		}
+		if byStem == nil {
+			byStem = make(map[string]covers)
+		}
+		c := byStem[stem]
+		if m.Type == "cover" && c.poster == "" {
+			c.poster = m.URL
+		} else if m.Type == "motion" && c.motion == "" {
+			c.motion = m.URL
+		}
+		byStem[stem] = c
+	}
+	for i := range content {
+		m := &content[i]
+		if m.Type == "video" {
+			c := byStem[strings.TrimSuffix(m.Filename, filepath.Ext(m.Filename))]
+			m.Poster = c.poster
+			m.AnimatedCoverURL = c.motion
+		}
+	}
+	p.Media = content
+	p.MediaCount = len(content)
+}
+
 // ── Query helpers ─────────────────────────────────────────────
 
 // listUsersQuery returns one row per user with the post count and the first
@@ -442,7 +512,8 @@ const listUsersQuery = `
 		 JOIN media m ON m.post_id = p2.id
 		 WHERE p2.uid = u.uid AND m.type = 'image'
 		 ORDER BY p2.create_time DESC, p2.id DESC, m.part ASC, m.id ASC
-		 LIMIT 1) AS first_thumb
+		 LIMIT 1) AS first_thumb,
+		(SELECT json_extract(up.data, '$.avatar_url') FROM user_profiles up WHERE up.uid = u.uid) AS avatar_url
 	FROM users u
 	ORDER BY u.nickname, u.uid
 	`
@@ -468,10 +539,11 @@ func loadListUsersContext(ctx context.Context) ([]models.UserSummary, error) {
 		defer rows.Close()
 		for rows.Next() {
 			var s models.UserSummary
-			var thumb sql.NullString
-			if err := rows.Scan(&s.UID, &s.Nickname, &s.PostCount, &thumb); err != nil {
+			var thumb, avatar sql.NullString
+			if err := rows.Scan(&s.UID, &s.Nickname, &s.PostCount, &thumb, &avatar); err != nil {
 				return err
 			}
+			s.AvatarURL = avatar.String
 			if thumb.Valid && thumb.String != "" {
 				s.FirstThumb = mediaURL(s.UID, thumb.String)
 			}
@@ -488,32 +560,41 @@ func GetUserPosts(uid string, offset, limit int, orderAsc bool) (nickname string
 	return GetUserPostsContext(context.Background(), uid, offset, limit, orderAsc)
 }
 
-// userPostsReadResult is the cached value for GetUserPostsContext. It is
-// stored as JSON bytes, so each caller decodes its own copy.
+// userPostsReadResult keeps the entire user page in one cache entry. JSON
+// decoding gives each caller an independent copy of the posts and profile.
 type userPostsReadResult struct {
 	Nickname string
 	Posts    []models.Post
 	Total    int
+	Profile  *models.UserProfile
 }
 
 // GetUserPostsContext is the context-aware variant of GetUserPosts.
 func GetUserPostsContext(ctx context.Context, uid string, offset, limit int, orderAsc bool) (nickname string, posts []models.Post, total int, err error) {
+	nickname, posts, total, _, err = GetUserPostsWithProfileContext(ctx, uid, offset, limit, orderAsc)
+	return nickname, posts, total, err
+}
+
+// GetUserPostsWithProfileContext returns a user page and optional profile from
+// one SQLite snapshot or the corresponding cached copy.
+func GetUserPostsWithProfileContext(ctx context.Context, uid string, offset, limit int, orderAsc bool) (nickname string, posts []models.Post, total int, profile *models.UserProfile, err error) {
 	if err := validatePagination(offset, limit); err != nil {
-		return "", nil, 0, err
+		return "", nil, 0, nil, err
 	}
 	result, err := readThroughCache(ctx, readCacheKeyUserPosts(uid, offset, limit, orderAsc), func(ctx context.Context) (userPostsReadResult, error) {
 		return loadUserPostsContext(ctx, uid, offset, limit, orderAsc)
 	})
 	if err != nil {
-		return "", nil, 0, err
+		return "", nil, 0, nil, err
 	}
-	return result.Nickname, result.Posts, result.Total, nil
+	return result.Nickname, result.Posts, result.Total, result.Profile, nil
 }
 
 func loadUserPostsContext(ctx context.Context, uid string, offset, limit int, orderAsc bool) (userPostsReadResult, error) {
 	var nickname string
 	var posts []models.Post
 	var total int
+	var profile *models.UserProfile
 	orderDir := "DESC"
 	if orderAsc {
 		orderDir = "ASC"
@@ -533,6 +614,12 @@ func loadUserPostsContext(ctx context.Context, uid string, offset, limit int, or
 		if nickname == "" {
 			nickname = uid
 		}
+
+		p, err := scanUserProfile(tx.QueryRowContext(ctx, userProfileQuery, uid))
+		if err != nil {
+			return err
+		}
+		profile = p
 
 		rows, err := tx.QueryContext(ctx, `
 			SELECT id, aweme_id, create_time, create_time_display,
@@ -582,7 +669,7 @@ func loadUserPostsContext(ctx context.Context, uid string, offset, limit int, or
 		posts = make([]models.Post, 0, len(postIDs))
 		for _, pid := range postIDs {
 			p := postMap[pid]
-			p.MediaCount = len(p.Media)
+			finishPostMedia(p)
 			posts = append(posts, *p)
 		}
 		return nil
@@ -590,7 +677,7 @@ func loadUserPostsContext(ctx context.Context, uid string, offset, limit int, or
 	if err != nil {
 		return userPostsReadResult{}, err
 	}
-	return userPostsReadResult{Nickname: nickname, Posts: posts, Total: total}, nil
+	return userPostsReadResult{Nickname: nickname, Posts: posts, Total: total, Profile: profile}, nil
 }
 
 // ── Cross-user query helpers ──────────────────────────────────
@@ -646,6 +733,11 @@ func metasToPosts(ctx context.Context, tx *sql.Tx, metas []postMeta) ([]models.P
 		return nil, nil
 	}
 
+	avatars, err := loadAvatarURLs(ctx, tx, metas)
+	if err != nil {
+		return nil, err
+	}
+
 	posts := make([]*models.Post, 0, len(metas))
 	postMap := make(map[int64]*models.Post, len(metas))
 	postIDs := make([]int64, 0, len(metas))
@@ -659,6 +751,7 @@ func metasToPosts(ctx context.Context, tx *sql.Tx, metas []postMeta) ([]models.P
 			MediaTypeCN:       pm.MediaTypeCN,
 			UID:               pm.UID,
 			Nickname:          pm.Nickname,
+			AvatarURL:         avatars[pm.UID],
 			Media:             make([]models.Media, 0),
 		}
 		posts = append(posts, p)
@@ -679,7 +772,7 @@ func metasToPosts(ctx context.Context, tx *sql.Tx, metas []postMeta) ([]models.P
 
 	out := make([]models.Post, 0, len(posts))
 	for _, p := range posts {
-		p.MediaCount = len(p.Media)
+		finishPostMedia(p)
 		out = append(out, *p)
 	}
 	return out, nil

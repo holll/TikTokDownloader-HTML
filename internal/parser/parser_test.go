@@ -61,6 +61,36 @@ func TestGroupPostsDeterministicSameTimeAndPart(t *testing.T) {
 	}
 }
 
+func TestMotionSuffixOnlyMarksWebPCover(t *testing.T) {
+	const prefix = "2026-03-01 10.00.00-视频-北辰-作品"
+	var files []*models.MediaFile
+	for _, tc := range []struct{ suffix, kind, desc string }{
+		{".mp4", "", "作品"},
+		{".motion.WEBP", "motion", "作品"},
+		{".motion.mp4", "", "作品.motion"},
+		{".motion.mov", "", "作品.motion"},
+		{".motion.png", "", "作品.motion"},
+	} {
+		f := ParseFilename(prefix + tc.suffix)
+		if f == nil || f.CoverKind != tc.kind || f.Desc != tc.desc {
+			t.Fatalf("ParseFilename(%q) = %+v, want kind %q, desc %q", tc.suffix, f, tc.kind, tc.desc)
+		}
+		files = append(files, f)
+	}
+	posts := GroupPosts(files)
+	if len(posts) != 2 {
+		t.Fatalf("got %d posts, want 2", len(posts))
+	}
+	for _, p := range posts {
+		if p.Desc != "作品.motion" {
+			continue
+		}
+		if len(p.Media) != 3 || p.Media[0].Type != "video" || p.Media[1].Type != "video" || p.Media[2].Type != "image" {
+			t.Fatalf("legacy motion suffix content not preserved: %+v", p.Media)
+		}
+	}
+}
+
 func TestCollectMediaFilesCheckedSkipsNonRegular(t *testing.T) {
 	dir := t.TempDir()
 	valid := "2026-01-01 00.00.00-图集-甲-一.png"

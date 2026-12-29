@@ -102,7 +102,7 @@ func GetUserPosts(c *gin.Context) {
 	}
 	orderAsc := c.DefaultQuery("order", "desc") == "asc"
 
-	nickname, posts, total, err := db.GetUserPostsContext(c.Request.Context(), uid, offset, limit, orderAsc)
+	nickname, posts, total, profile, err := db.GetUserPostsWithProfileContext(c.Request.Context(), uid, offset, limit, orderAsc)
 	if err != nil {
 		writeDBError(c, err)
 		return
@@ -111,7 +111,22 @@ func GetUserPosts(c *gin.Context) {
 		posts = []models.Post{}
 	}
 
+	authorName := nickname
+	var avatarURL string
+	if profile != nil {
+		if profile.Nickname != "" {
+			authorName = profile.Nickname
+		}
+		avatarURL = profile.AvatarURL
+	}
+	// User reels need the same author identity as cross-user feeds.
+	for i := range posts {
+		posts[i].UID = uid
+		posts[i].Nickname = authorName
+		posts[i].AvatarURL = avatarURL
+	}
 	c.JSON(http.StatusOK, models.UserDetail{
+		Profile:  profile,
 		UID:      uid,
 		Nickname: nickname,
 		Posts:    posts,

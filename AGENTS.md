@@ -115,7 +115,7 @@ ARM64 构建：
 
 ```bash
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
-  go build -ldflags '-s -w' -o TikTokDownloader-HTML-linux-arm64 .
+  sh scripts/build.sh TikTokDownloader-HTML-linux-arm64
 ```
 
 如果使用 UPX，必须执行 `upx -t` 并重新验证 SHA-256。分享构建产物时优先使用配置好的私有 share Worker，不要把 token 写入命令或回复。

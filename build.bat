@@ -10,15 +10,21 @@ echo ----------------------------------------------------
 echo Building multi-platform binaries...
 echo ----------------------------------------------------
 
-REM Get version from git tag
-for /f "delims=" %%a in ('git describe --tags --abbrev^=0 2^>nul') do set VERSION=%%a
-if "%VERSION%"=="" set VERSION=0.0.0
+REM Describe the checked-out revision, not just the most recent release.
+set "VERSION=dev"
+for /f "delims=" %%a in ('git rev-parse --short^=12 HEAD 2^>nul') do set "VERSION=dev+%%a"
+for /f "delims=" %%a in ('git describe --tags --dirty --match "v[0-9]*" 2^>nul') do set "VERSION=%%a"
 
-REM Get short commit hash
-for /f "delims=" %%a in ('git rev-parse --short HEAD') do set COMMIT=%%a
+REM Get short commit hash for the text summary.
+for /f "delims=" %%a in ('git rev-parse --short HEAD 2^>nul') do set "COMMIT=%%a"
 
-REM Get build timestamp
-for /f "delims=" %%a in ('powershell -command "Get-Date -Format yyyy-MM-dd_HH-mm-ss"') do set BUILDTIME=%%a
+REM Use the same RFC3339 UTC format as scripts/build.sh.
+set "BUILDTIME="
+for /f "delims=" %%a in ('powershell -NoProfile -Command "[DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)"') do set "BUILDTIME=%%a"
+if not defined BUILDTIME (
+    echo Could not determine the build time. >&2
+    exit /b 1
+)
 
 echo Version: %VERSION%
 echo Commit:  %COMMIT%
@@ -73,7 +79,8 @@ for %%T in (%TARGETS%) do (
 
         go build ^
             -o "!OUTFILE!" ^
-            -ldflags "-s -w" ^
+            -trimpath ^
+            -ldflags "-s -w -X main.buildVersion=!VERSION! -X main.buildTime=!BUILDTIME!" ^
             .
 
         if errorlevel 1 (

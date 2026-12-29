@@ -359,6 +359,49 @@ func TestScanRebuildsWhenDirectoryTimestampWasRestored(t *testing.T) {
 	}
 }
 
+func TestRedundantIndexMigrationPreservesIncrementalScan(t *testing.T) {
+	volume := setupSyncEnv(t)
+	writeUserDir(t, volume, "UID403_己_发布作品", "2026-05-05 10.00.00-图集-己-图片.png")
+	if err := FullScan(volume); err != nil {
+		t.Fatal(err)
+	}
+	// Recreate the prior release's indexes on an otherwise current database.
+	if _, err := db.DB.Exec(`CREATE INDEX idx_posts_time ON posts(uid, create_time DESC);
+		CREATE INDEX idx_posts_create_time ON posts(create_time DESC);`); err != nil {
+		t.Fatal(err)
+	}
+	postID := func() int64 {
+		t.Helper()
+		var id int64
+		if err := db.DB.QueryRow(`SELECT id FROM posts WHERE uid = '403'`).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	originalID := postID()
+	db.Close()
+	if err := db.Init(filepath.Join(filepath.Dir(volume), "data # %.db")); err != nil {
+		t.Fatal(err)
+	}
+	reads := 0
+	collectMediaFiles = func(path string) ([]*models.MediaFile, error) {
+		reads++
+		return parser.CollectMediaFilesChecked(path)
+	}
+	if err := FullScan(volume); err != nil {
+		t.Fatal(err)
+	}
+	if id := postID(); reads != 0 || id != originalID {
+		t.Fatalf("upgrade reindexed unchanged user: reads=%d, id=%d, want 0/%d", reads, id, originalID)
+	}
+	if err := RebuildContext(t.Context(), volume); err != nil {
+		t.Fatal(err)
+	}
+	if u, p, m := counts(t); reads != 1 || u != 1 || p != 1 || m != 1 {
+		t.Fatalf("forced rebuild reads=%d, counts=%d/%d/%d, want 1 and 1/1/1", reads, u, p, m)
+	}
+}
+
 func TestScanRebuildsLegacyIndexWithoutTrustingJSON(t *testing.T) {
 	volume := setupSyncEnv(t)
 	const name = "UID404_己_发布作品"

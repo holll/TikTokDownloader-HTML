@@ -92,7 +92,7 @@ TikTokDownloader/
 │
 ├── web/
 │   ├── home.html                 # 首页（时间排序 Reel）
-│   ├── index.html                # 关注入口（时间线 Reel）
+│   ├── index.html                # 关注入口（可搜索的存档作者目录）
 │   ├── user.html                 # 用户作品页（用户 Reel）
 │   ├── random.html               # 推荐页（随机 Reel）
 │   ├── timeline.html             # 最新动态页（时间线 Reel）
@@ -184,14 +184,18 @@ YYYY-MM-DD HH.MM.SS-类型-昵称-描述[_序号].扩展名
   │           4. 单事务清空旧索引并写入新索引
   │           5. LogSync；任一步失败则回滚并保留旧索引
   │
-  ├─→ 可选的定时扫描 goroutine（--scan-interval 30m，0 禁用）→ 到期调用 FullScan
+  ├─→ 定时扫描：后台关闭时使用 --scan-interval（默认 30m，0 禁用）；开启时使用 SQLite 配置
   │
-  └─→ POST /api/sync 手动触发 FullScan
+  └─→ 管理后台（后台任务）或受保护的 POST /api/sync（同步 CLI）触发增量扫描 / 全量重建
 ```
 
 启动扫描、定时扫描和手动同步共用同一把非阻塞锁（`sync.TryLock`）：同一时刻只运行一个 `FullScan`，并发调用者立即得到 `sync.ErrBusy`，手动接口将其映射为 `409 Conflict`。同一 UID 对应两个用户目录时，`ScanUsers` 因映射歧义返回错误，扫描拒绝执行并保留旧索引。数据库以 WAL 模式打开（`busy_timeout=5000`）。响应头与缓存契约见第六节；媒体仅在数据库中已登记时才提供，支持 `HEAD`/`Range`，非法或未登记请求统一返回 `404` 且为 `private, no-store`。
 
-### 4.4 请求到响应链路（以用户页为例）
+### 4.4 管理后台与预热状态
+
+后台只挂载于管理员配置的专用路径，HTML/CSS 单独嵌入，不加入公开页面的资源引用。后台和命令行扫描入口要求 Basic 认证，浏览器修改操作还验证 CSRF token。配置存在 `admin_settings`；预热的成功与重试时间按 `(origin, uid, filename)` 写入 `cdn_warm_state`，不依赖扫描时可能重建的 `media.id`。当前批次按去重后的到期媒体 URL 取有界快照，释放读取连接后逐个 GET，不在网络请求期间保持 SQLite 事务。手动和定时预热使用同一进程内互斥，不支持多个进程同时预热同一数据库。启用方式见[管理员后台](../README.md#管理员后台)。
+
+### 4.5 请求到响应链路（以用户页为例）
 
 ```
 浏览器 GET /user/12345
@@ -221,7 +225,7 @@ handler.GetUserPosts → db.GetUserPosts
 IntersectionObserver 监控 sentinel → 滚动触发下一页
 ```
 
-### 4.5 Reel 媒体窗口
+### 4.6 Reel 媒体窗口
 
 ```
 Reel renderSlides()
@@ -242,41 +246,29 @@ Reel renderSlides()
 |------|-----|---------|---------|
 | 首页 | `/` | `/api/timeline` | 时间线 Reel |
 | 推荐 | `/random` | `/api/random` | 随机 Reel |
-| 关注 | `/following` | `/api/timeline` | 时间线 Reel |
+| 关注 | `/following` | `/api/users` | 存档作者目录，点选打开用户主页 |
+| 用户主页 | `/user/:uid?view=profile` | `/api/users/:uid` | 复用作者资料与作品网格，不启动 Reel |
 | 用户作品 | `/user/:uid` | `/api/users/:uid` | 用户 Reel |
 | 最新动态 | `/timeline` | `/api/timeline` | 时间线 Reel |
+| 喜欢 / 收藏 | `/?view=liked`、`/?view=saved` | 浏览器 `localStorage` | 按本机标记时间倒序排列 |
 
 所有设备进入同一套 Reel；移动端是纵向全屏放映，桌面端由 `desktop.css` 调整为媒体列 + 信息栏。
 
 ### 5.2 组件复用
 
-```
-┌─────────────────────────────────────────────┐
-│      tab-bar (移动底部 / 桌面左侧 rail)       │
-├─────────────────────────────────────────────┤
-│                页面特有 header               │
-├─────────────────────────────────────────────┤
-│         posts-container (瀑布流)             │
-│  ┌─ post-card ──────────────────────────┐  │
-│  │  post-header  [时间 + 类型标签]       │  │
-│  │  post-user    [@昵称] (feed 页专属)   │  │
-│  │  post-desc    [高亮 #hashtag]         │  │
-│  │  media-grid   [懒加载 img/video]      │  │
-│  └──────────────────────────────────────┘  │
-├─────────────────────────────────────────────┤
-│            sentinel (瀑布流触发)             │
-├─────────────────────────────────────────────┤
-│              lightbox (图片/视频灯箱)         │
-└─────────────────────────────────────────────┘
-```
+- `reel.js` 管理当前作品、邻近媒体窗口、手势、作者主页和设置。媒体区高度扣除底栏，单个作品与滚动容器等高。
+- `reel-controls.js` 在 `reel.js` 之前加载，负责操作栏、进度条、分享与本机标记。`reel-marks-v1` 保存已标记的作品元数据和时间，不保存媒体字节。读取时只接受本站对应 UID 的媒体路径。
+- `following.js` 提供作者目录、搜索和主页直达。`lightbox.js` 独立管理点开作品后的媒体资源。
 
 ### 5.3 CSS 文件分工
 
 | 文件 | 职责 |
 |------|------|
-| `style.css` | 全局重置、Post 卡片、Media 网格、Lightbox、用户卡片、搜索栏、响应式 |
-| `nav.css` | 移动端底部导航基础样式（首页 / 推荐 / 关注，独立文件便于所有页面与 Reel 共享） |
-| `desktop.css` | ≥1024px 桌面大屏 UI：左侧 rail、编辑式信息流、关注页网格、用户页头部、Reel 放映室与作者 modal |
+| `style.css` | 全局重置、灯箱、Reel 滚动容器、作者主页及播放设置 |
+| `nav.css` | 共用底栏：首页、关注、随机推荐、喜欢、收藏 |
+| `reel-fixes.css` | 全屏对话框、频道、右侧操作栏、播放进度和反馈 |
+| `following.css` | 作者目录及搜索 |
+| `desktop.css` | ≥1024px 的媒体列、信息栏和作者弹层 |
 
 ## 六、HTTP 响应头、缓存与 CDN 预热
 

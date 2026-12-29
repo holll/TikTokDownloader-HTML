@@ -63,7 +63,7 @@ func newTestHTTPHandler(t *testing.T) http.Handler {
 	oldRoot := handler.VolumeDir
 	handler.VolumeDir = volumeDir
 	t.Cleanup(func() { handler.VolumeDir = oldRoot })
-	return newHTTPHandler(volumeDir)
+	return newHTTPHandler(volumeDir, nil)
 }
 
 func assertMainSecurityHeaders(t *testing.T, w *httptest.ResponseRecorder) {
@@ -110,12 +110,13 @@ func TestHashedAssetURLsAndHTMLReferences(t *testing.T) {
 		})
 	}
 
+	reelAssets := []string{"css/style.css", "css/nav.css", "css/desktop.css", "css/reel-fixes.css", "js/lazy-loader.js", "js/media-utils.js", "js/lightbox.js", "js/app.js", "js/reel-controls.js", "js/reel.js"}
 	expectedPages := map[string][]string{
-		"/":           {"css/style.css", "css/nav.css", "css/desktop.css", "css/reel-fixes.css", "js/lazy-loader.js", "js/lightbox.js", "js/app.js", "js/reel.js"},
-		"/following":  {"css/style.css", "css/nav.css", "css/desktop.css", "js/lazy-loader.js", "js/app.js"},
-		"/user/12345": {"css/style.css", "css/nav.css", "css/desktop.css", "js/lazy-loader.js", "js/lightbox.js", "js/app.js"},
-		"/random":     {"css/style.css", "css/nav.css", "css/desktop.css", "css/reel-fixes.css", "js/lazy-loader.js", "js/lightbox.js", "js/app.js", "js/reel.js"},
-		"/timeline":   {"css/style.css", "css/nav.css", "css/desktop.css", "css/reel-fixes.css", "js/lazy-loader.js", "js/lightbox.js", "js/app.js"},
+		"/":           reelAssets,
+		"/following":  {"css/style.css", "css/nav.css", "css/following.css", "js/app.js", "js/following.js"},
+		"/user/12345": reelAssets,
+		"/random":     reelAssets,
+		"/timeline":   reelAssets,
 	}
 	for page, expected := range expectedPages {
 		t.Run("page "+page, func(t *testing.T) {
@@ -125,6 +126,14 @@ func TestHashedAssetURLsAndHTMLReferences(t *testing.T) {
 				t.Fatalf("status = %d, want %d", w.Code, http.StatusOK)
 			}
 			body := w.Body.String()
+			if page == "/following" {
+				if !strings.Contains(body, `id="following-list"`) || !strings.Contains(body, `href="/following" class="tab-item active" aria-current="page"`) {
+					t.Error("following page does not expose its own author list and current tab")
+				}
+				if strings.Contains(body, `data-reel-auto-open`) {
+					t.Error("following page must not open the homepage timeline Reel")
+				}
+			}
 			for _, sourceKey := range expected {
 				asset, ok := assets.bySource[sourceKey]
 				if !ok {

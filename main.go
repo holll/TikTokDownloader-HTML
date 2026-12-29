@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"embed"
 	"errors"
 	"flag"
+	"fmt"
 	"io/fs"
 	"log"
 	"net"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"TikTokDownloader-HTML/internal/admin"
 	"TikTokDownloader-HTML/internal/db"
 	"TikTokDownloader-HTML/internal/handler"
 	"TikTokDownloader-HTML/internal/sync"
@@ -54,7 +57,7 @@ func resolvePort(cliPort string) string {
 // buildRouter registers all routes. Security headers and the default no-store
 // cache policy are applied by newHTTPHandler so they also cover Gin's 404/405
 // and CrossOriginProtection's 403 responses.
-func buildRouter(volumeDir string) *gin.Engine {
+func buildRouter(volumeDir string, console *admin.Console) *gin.Engine {
 	r := gin.Default()
 	r.HandleMethodNotAllowed = true
 	assets := buildAssetManifest()
@@ -65,6 +68,13 @@ func buildRouter(volumeDir string) *gin.Engine {
 		log.Fatalf("禁用 Gin 信任代理失败: %v", err)
 	}
 
+	// Build diagnostics are independent of the archive and SQLite.
+	build := currentBuildMetadata()
+	r.GET("/api/version", func(c *gin.Context) {
+		c.Header("Cache-Control", handler.CacheControlNoStore)
+		c.JSON(http.StatusOK, build)
+	})
+
 	// API (reads from SQLite). All API handlers set private, no-store on every
 	// success/error path; the outer middleware defaults unknown routes too.
 	r.GET("/api/users", handler.ListUsers)
@@ -73,9 +83,23 @@ func buildRouter(volumeDir string) *gin.Engine {
 	r.GET("/api/random", handler.GetRandomPosts)
 	r.GET("/api/timeline", handler.GetTimelinePosts)
 
-	// Manual re-sync endpoint. Cache-Control is private/no-store everywhere so
-	// a shared CDN cannot serve stale or user-specific data by default.
+	// The old CLI path remains usable with admin credentials; the public
+	// frontend has no link or unauthenticated route that can start a scan.
+	if console != nil {
+		r.GET(console.Path, gin.WrapH(console))
+		r.POST(console.Path, gin.WrapH(console))
+		r.GET(console.Path+"style.css", gin.WrapH(console))
+	}
 	r.POST("/api/sync", func(c *gin.Context) {
+		if !console.Authorize(c.Writer, c.Request) {
+			return
+		}
+		// A custom header cannot be set by a cross-site HTML form, even in
+		// old browsers that omit fetch metadata. The console uses a CSRF token.
+		if c.GetHeader("X-Archive-CLI") != "1" {
+			c.JSON(http.StatusForbidden, gin.H{"error": "missing X-Archive-CLI header"})
+			return
+		}
 		log.Println("[api] 收到手动同步请求...")
 		scan := sync.FullScanContext
 		if c.Query("full") == "1" {
@@ -102,51 +126,31 @@ func buildRouter(volumeDir string) *gin.Engine {
 
 	// SPA pages - from embedded FS. HTML is short-lived because it contains
 	// the current content-hashed asset URLs.
-	r.GET("/", func(c *gin.Context) {
-		data, err := renderEmbeddedPage("home.html", assets)
-		if err != nil {
-			c.Status(http.StatusNotFound)
-			return
+	// Read the deployment switch once. The URL parameter by itself cannot
+	// enable the diagnostics, and ordinary pages never load the script.
+	reelDebugEnabled := strings.TrimSpace(os.Getenv("REEL_DEBUG")) == "1"
+	servePage := func(name string, hasReel bool) gin.HandlerFunc {
+		return func(c *gin.Context) {
+			debug := hasReel && reelDebugEnabled && c.Query("reel_debug") == "1"
+			data, err := renderEmbeddedPage(name, assets)
+			if err != nil {
+				c.Status(http.StatusNotFound)
+				return
+			}
+			cache := handler.CacheControlHTML
+			if debug {
+				data = addReelDebugScript(data, assets)
+				cache = handler.CacheControlNoStore
+			}
+			c.Header("Cache-Control", cache)
+			c.Data(http.StatusOK, "text/html; charset=utf-8", data)
 		}
-		c.Header("Cache-Control", handler.CacheControlHTML)
-		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
-	})
-	r.GET("/following", func(c *gin.Context) {
-		data, err := renderEmbeddedPage("index.html", assets)
-		if err != nil {
-			c.Status(http.StatusNotFound)
-			return
-		}
-		c.Header("Cache-Control", handler.CacheControlHTML)
-		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
-	})
-	r.GET("/user/:uid", func(c *gin.Context) {
-		data, err := renderEmbeddedPage("user.html", assets)
-		if err != nil {
-			c.Status(http.StatusNotFound)
-			return
-		}
-		c.Header("Cache-Control", handler.CacheControlHTML)
-		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
-	})
-	r.GET("/random", func(c *gin.Context) {
-		data, err := renderEmbeddedPage("random.html", assets)
-		if err != nil {
-			c.Status(http.StatusNotFound)
-			return
-		}
-		c.Header("Cache-Control", handler.CacheControlHTML)
-		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
-	})
-	r.GET("/timeline", func(c *gin.Context) {
-		data, err := renderEmbeddedPage("timeline.html", assets)
-		if err != nil {
-			c.Status(http.StatusNotFound)
-			return
-		}
-		c.Header("Cache-Control", handler.CacheControlHTML)
-		c.Data(http.StatusOK, "text/html; charset=utf-8", data)
-	})
+	}
+	r.GET("/", servePage("home.html", true))
+	r.GET("/following", servePage("index.html", false))
+	r.GET("/user/:uid", servePage("user.html", true))
+	r.GET("/random", servePage("random.html", true))
+	r.GET("/timeline", servePage("timeline.html", true))
 
 	// Static assets - from embedded FS. Hashed URLs are immutable; legacy
 	// unversioned URLs remain available with the conservative cache policy for
@@ -188,17 +192,43 @@ func buildRouter(volumeDir string) *gin.Engine {
 // newHTTPHandler wires SecurityHeaders outside CrossOriginProtection so that
 // cross-site POST rejections (including POST /api/sync) also carry the security
 // and no-store headers.
-func newHTTPHandler(volumeDir string) http.Handler {
+func newHTTPHandler(volumeDir string, console *admin.Console) http.Handler {
 	crossOrigin := http.NewCrossOriginProtection()
-	return handler.SecurityHeaders(crossOrigin.Handler(buildRouter(volumeDir)))
+	return handler.SecurityHeaders(crossOrigin.Handler(buildRouter(volumeDir, console)))
+}
+
+func resolveScanInterval(cliValue string) (time.Duration, error) {
+	raw := strings.TrimSpace(cliValue)
+	if raw == "" {
+		raw = strings.TrimSpace(os.Getenv("SCAN_INTERVAL"))
+	}
+	if raw == "" {
+		return 30 * time.Minute, nil
+	}
+	if raw == "0" {
+		return 0, nil
+	}
+	interval, err := time.ParseDuration(raw)
+	if err != nil || interval < 0 {
+		if err == nil {
+			err = errors.New("must not be negative")
+		}
+		return 0, fmt.Errorf("invalid scan interval %q: %w", raw, err)
+	}
+	return interval, nil
 }
 
 func main() {
 	cliVolumeDir := flag.String("volume-dir", "", "Volume directory path (overrides VOLUME_DIR env)")
 	cliPort := flag.String("port", "", "HTTP server port (overrides PORT env)")
 	cliHost := flag.String("host", "", "HTTP bind host (overrides HOST env; default 127.0.0.1)")
-	cliScanIntv := flag.Duration("scan-interval", 30*time.Minute, "Periodic full-scan interval (0 to disable)")
+	cliScanIntv := flag.String("scan-interval", "", "Periodic full-scan interval (duration, 0 to disable; overrides SCAN_INTERVAL)")
 	flag.Parse()
+
+	scanInterval, err := resolveScanInterval(*cliScanIntv)
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	// ── Configuration ──────────────────────────────────────────
 	volumeDir := *cliVolumeDir
@@ -222,12 +252,25 @@ func main() {
 	}
 	defer db.Close()
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	console, err := admin.New(ctx, db.DB, volumeDir, webFS, admin.Config{
+		Path: os.Getenv("ADMIN_PATH"), Password: os.Getenv("ADMIN_PASSWORD"), Token: os.Getenv("ADMIN_TOKEN"),
+		CDNOrigin: os.Getenv("ADMIN_CDN_ORIGIN"), InitialScanInterval: scanInterval,
+	})
+	if err != nil {
+		log.Fatalf("管理后台初始化失败: %v", err)
+	}
+
 	// Run initial sync in background (logs whether DB is empty, then always scans)
 	go sync.RunInitialSync(volumeDir)
 
-	// Periodic automatic scan
-	if *cliScanIntv > 0 {
-		intv := *cliScanIntv
+	// With the console enabled, persisted settings drive both timers.
+	if console != nil {
+		log.Println("[admin] 专用管理路由已启用，请通过 HTTPS 或本机回环访问")
+		go console.Run()
+	} else if scanInterval > 0 {
+		intv := scanInterval
 		log.Printf("[sync] 定时扫描已启用，间隔 %v", intv)
 		go func() {
 			ticker := time.NewTicker(intv)
@@ -262,7 +305,7 @@ func main() {
 	// off; request header/body reads and idle keep-alives remain bounded.
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           newHTTPHandler(volumeDir),
+		Handler:           newHTTPHandler(volumeDir, console),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       120 * time.Second,

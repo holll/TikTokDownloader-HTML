@@ -87,3 +87,9 @@ func renderEmbeddedPage(name string, manifest assetManifest) ([]byte, error) {
 	}
 	return data, nil
 }
+
+func addReelDebugScript(data []byte, manifest assetManifest) []byte {
+	const end = "</body>"
+	asset := manifest.bySource["js/reel-debug.js"]
+	return bytes.Replace(data, []byte(end), []byte(`<script defer src="`+asset.url+`"></script>`+"\n"+end), 1)
+}

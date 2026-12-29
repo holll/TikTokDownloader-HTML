@@ -21,16 +21,22 @@ var ErrBusy = errors.New("sync already in progress")
 
 var scanMu gosync.Mutex
 
-// Tests can inject directory read failures and cancellation here.
-var collectMediaFiles = parser.CollectMediaFilesChecked
+// Tests can inject directory/profile read failures and cancellation here.
+var (
+	collectMediaFiles = parser.CollectMediaFilesChecked
+	readProfile       = scanner.ReadProfile
+)
 
-// Bump this when filename parsing or post grouping changes.
-const scanIndexVersion = 1
+// Bump this when filename parsing, post grouping or sidecar imports change.
+const scanIndexVersion = 3
 
 type scanUser struct {
-	user  scanner.UserInfo
-	posts []models.Post
-	media int
+	user    scanner.UserInfo
+	profile *models.UserProfile
+	state   db.ScanState
+	posts   []models.Post
+	rebuild bool
+	sameDir bool
 }
 
 // FullScan reconciles the entire volume, rebuilding only changed user indexes.
@@ -78,29 +84,50 @@ func scan(ctx context.Context, volumeDir string, force bool) error {
 		return fmt.Errorf("scan user directories (old index preserved): %w", err)
 	}
 
-	// Cache hits use only metadata from the directory enumeration. Read and
-	// parse changed directories before taking SQLite's write lock.
+	volume, err := os.OpenRoot(volumeDir)
+	if err != nil {
+		return fmt.Errorf("open archive root: %w", err)
+	}
+	defer volume.Close()
+
+	// Cache hits use only metadata from directory enumeration, except for a
+	// pending profile retry. Keep filesystem reads outside SQLite's write lock.
 	plansStarted := time.Now()
 	var plans []scanUser
-	var totalPosts, totalMedia int
+	var totalPosts, totalMedia, rebuilt int
 	for _, u := range users {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		old := states[u.UID]
 		delete(states, u.UID)
-		if !force && old.Version == scanIndexVersion && old.DirMtimeNS == u.ModTime.UnixNano() &&
-			old.DirPath == u.DirPath && old.DirName == u.DirName && old.Nickname == u.Nickname {
+		sameDir := old.DirPath == u.DirPath && old.DirName == u.DirName
+		rebuild := force || !sameDir || old.Nickname != u.Nickname ||
+			old.Version != scanIndexVersion || old.DirMtimeNS != u.ModTime.UnixNano()
+		if !rebuild && !old.ProfileRetry {
 			totalPosts += old.PostsCount
 			totalMedia += old.MediaFiles
 			continue
 		}
-		files, err := collectMediaFiles(u.DirPath)
-		if err != nil {
-			return fmt.Errorf("read user directory %q: %w", u.DirName, err)
+		p := scanUser{user: u, sameDir: sameDir, rebuild: rebuild, state: old}
+		if rebuild {
+			files, err := collectMediaFiles(u.DirPath)
+			if err != nil {
+				return fmt.Errorf("read user directory %q: %w", u.DirName, err)
+			}
+			p.posts = parser.GroupPosts(files)
+			p.state = db.ScanState{UID: u.UID, DirMtimeNS: u.ModTime.UnixNano(), Version: scanIndexVersion,
+				PostsCount: len(p.posts), MediaFiles: len(files)}
+			rebuilt++
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		profile, err := readProfile(volume, u)
+		p.profile = profile
+		p.state.ProfileRetry = err != nil && !errors.Is(err, scanner.ErrInvalidProfile)
+		if err != nil {
+			log.Printf("[sync] WARN 读取用户 %s 的 profile.json: %v (重试: %t)", u.UID, err, p.state.ProfileRetry)
 		}
 		info, err := os.Lstat(u.DirPath)
 		if err != nil {
@@ -109,10 +136,11 @@ func scan(ctx context.Context, volumeDir string, force bool) error {
 		if !info.IsDir() || !info.ModTime().Equal(u.ModTime) {
 			return fmt.Errorf("user directory %q changed during scan; retry sync", u.DirName)
 		}
-		posts := parser.GroupPosts(files)
-		totalPosts += len(posts)
-		totalMedia += len(files)
-		plans = append(plans, scanUser{user: u, posts: posts, media: len(files)})
+		totalPosts += p.state.PostsCount
+		totalMedia += p.state.MediaFiles
+		if rebuild || !p.state.ProfileRetry {
+			plans = append(plans, p)
+		}
 	}
 	deleted := make([]string, 0, len(states))
 	for uid := range states {
@@ -135,23 +163,40 @@ func scan(ctx context.Context, volumeDir string, force bool) error {
 		return ErrBusy
 	}
 
+	deleteStarted := time.Now()
 	for _, uid := range deleted {
 		if err := db.DeleteIndexedUser(ctx, tx, uid); err != nil {
 			return fmt.Errorf("remove indexed user %s: %w", uid, err)
 		}
 	}
-	if len(plans) > 0 {
-		writer, err := db.NewSyncWriter(ctx, tx)
+	deleteDuration := time.Since(deleteStarted)
+
+	writeStarted := time.Now()
+	var writer *db.SyncWriter
+	var rebuildDeleteDuration, insertDuration time.Duration
+	if rebuilt > 0 {
+		writer, err = db.NewSyncWriter(ctx, tx)
 		if err != nil {
 			return err
 		}
 		defer func() { _ = writer.Close() }()
-		for i := range plans {
-			p := &plans[i]
-			u := p.user
-			if err := db.DeleteIndexedUser(ctx, tx, u.UID); err != nil {
+	}
+	for i := range plans {
+		p := &plans[i]
+		u := p.user
+		if p.rebuild {
+			// Preserve the old profile on a read failure only if the winning
+			// directory is unchanged. A different directory gets a fresh index.
+			removeIndex := db.DeleteIndexedUser
+			if p.sameDir {
+				removeIndex = db.DeleteIndexedPosts
+			}
+			deleteRebuildStarted := time.Now()
+			if err := removeIndex(ctx, tx, u.UID); err != nil {
 				return fmt.Errorf("replace indexed user %s: %w", u.UID, err)
 			}
+			rebuildDeleteDuration += time.Since(deleteRebuildStarted)
+			insertStarted := time.Now()
 			if err := writer.ReplaceUser(ctx, u.UID, u.Nickname, u.DirName, u.DirPath); err != nil {
 				return err
 			}
@@ -166,26 +211,39 @@ func scan(ctx context.Context, volumeDir string, force bool) error {
 					}
 				}
 			}
-			if err := db.SaveScanState(ctx, tx, db.ScanState{UID: u.UID, DirMtimeNS: u.ModTime.UnixNano(), Version: scanIndexVersion, PostsCount: len(p.posts), MediaFiles: p.media}); err != nil {
-				return fmt.Errorf("save scan state uid=%s: %w", u.UID, err)
+			insertDuration += time.Since(insertStarted)
+		}
+		if !p.state.ProfileRetry {
+			if p.profile != nil {
+				if err := db.SaveUserProfile(ctx, tx, p.profile); err != nil {
+					return fmt.Errorf("save profile uid=%s: %w", u.UID, err)
+				}
+			} else if err := db.DeleteUserProfile(ctx, tx, u.UID); err != nil {
+				return fmt.Errorf("delete profile uid=%s: %w", u.UID, err)
 			}
 		}
+		if err := db.SaveScanState(ctx, tx, p.state); err != nil {
+			return fmt.Errorf("save scan state uid=%s: %w", u.UID, err)
+		}
 	}
+	writeDuration := time.Since(writeStarted)
 	if err := db.LogScan(ctx, tx, len(users), totalPosts); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	commitStarted := time.Now()
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	commitDuration := time.Since(commitStarted)
 	if len(plans)+len(deleted) > 0 {
 		db.InvalidateReadCache()
 	}
 
-	log.Printf("[sync] 完成: %d 位用户, %d 条作品, %d 个媒体文件 (重建 %d, 跳过 %d, 移除 %d; 目录 %s, 读取解析 %s, SQLite %s, 总计 %s)",
-		len(users), totalPosts, totalMedia, len(plans), len(users)-len(plans), len(deleted), usersDuration.Round(time.Millisecond), plansDuration.Round(time.Millisecond), time.Since(dbStarted).Round(time.Millisecond), time.Since(started).Round(time.Millisecond))
+	log.Printf("[sync] 完成: %d 位用户, %d 条作品, %d 个媒体文件 (重建 %d, 补录资料 %d, 跳过 %d, 移除 %d; 目录 %s, 读取解析 %s, SQLite %s [删除 %s, 写入 %s (重建删除 %s, 插入 %s), 提交 %s], 总计 %s)",
+		len(users), totalPosts, totalMedia, rebuilt, len(plans)-rebuilt, len(users)-len(plans), len(deleted), usersDuration.Round(time.Millisecond), plansDuration.Round(time.Millisecond), time.Since(dbStarted).Round(time.Millisecond), deleteDuration.Round(time.Millisecond), writeDuration.Round(time.Millisecond), rebuildDeleteDuration.Round(time.Millisecond), insertDuration.Round(time.Millisecond), commitDuration.Round(time.Millisecond), time.Since(started).Round(time.Millisecond))
 	return nil
 }
 

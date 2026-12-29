@@ -375,6 +375,40 @@ func TestOpenMigratesLegacySchemaPreservingData(t *testing.T) {
 	assertMigrated("after re-open", d2)
 }
 
+func TestOpenMigratesProfileRetryPreservingScanState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old-scan-state.db")
+	d, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, err := d.Exec(`
+		ALTER TABLE scan_index_state DROP COLUMN profile_retry;
+		INSERT INTO users (uid, nickname, dir_name, dir_path) VALUES ('42', 'user', 'dir', '/dir');
+		INSERT INTO scan_index_state (uid, dir_mtime_ns, version, posts_count, media_files)
+		VALUES ('42', 123, 2, 10, 12);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	migrated, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer migrated.Close()
+	states, err := LoadScanStates(t.Context(), migrated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := ScanState{UID: "42", Nickname: "user", DirName: "dir", DirPath: "/dir",
+		DirMtimeNS: 123, Version: 2, PostsCount: 10, MediaFiles: 12, ProfileRetry: false}
+	if got := states["42"]; got != want {
+		t.Fatalf("migrated scan state = %+v, want %+v", got, want)
+	}
+}
+
 func TestOpenLegacySchemaConcurrently(t *testing.T) {
 	const (
 		rounds = 5

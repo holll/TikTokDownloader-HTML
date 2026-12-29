@@ -1,0 +1,170 @@
+{{define "login.html"}}
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex, nofollow">
+  <title>归档运维 · 登录</title>
+  <link rel="stylesheet" href="{{.Path}}style.css">
+</head>
+<body>
+  <main class="login-shell">
+    <section class="login-card" aria-labelledby="login-title">
+      <p class="eyebrow">TikTokDownloader / 运维</p>
+      <h1 id="login-title">管理员登录</h1>
+      <p class="login-intro">请输入管理员密码继续。</p>
+      {{if .Notice}}<p class="notice error" role="alert">{{.Notice}}</p>{{end}}
+      <form method="post" action="{{.Path}}" class="login-form">
+        <input type="hidden" name="action" value="login">
+        <label for="admin-password">管理员密码</label>
+        <input id="admin-password" name="password" type="password" minlength="8" maxlength="256" autocomplete="current-password" enterkeyhint="done" required autofocus>
+        <p class="hint">密码至少 8 位。</p>
+        <button type="submit">登录管理后台</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>
+{{end}}
+
+{{define "console.html"}}
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex, nofollow">
+  <title>归档运维 · 管理后台</title>
+  <link rel="stylesheet" href="{{.Path}}style.css">
+</head>
+<body>
+  <main>
+    <header class="page-header">
+      <p class="eyebrow">TikTokDownloader / 运维</p>
+      <h1>归档管理</h1>
+      <p>在这里维护媒体索引、调整任务间隔和预热 CDN。</p>
+      <a class="button refresh" href="{{.Path}}">刷新任务状态</a>
+    </header>
+    {{if .Notice}}
+      <p class="notice{{if .Error}} error{{end}}" role="{{if .Error}}alert{{else}}status{{end}}">{{.Notice}}</p>
+    {{end}}
+
+    <section class="dashboard-hero" aria-labelledby="overview-title">
+      <div class="hero-copy">
+        <p class="eyebrow">ARCHIVE PULSE / 实时概览</p>
+        <h2 id="overview-title">归档运行概览</h2>
+        <p>一眼查看归档规模与 EdgeOne 缓存覆盖。所有数字来自当前 SQLite 索引和最近 7 天的预热记录。</p>
+      </div>
+      <div class="overview-grid" aria-label="归档资源统计">
+        <div class="overview-card"><span>用户</span><strong>{{if .ArchiveOK}}{{.Archive.Users}}{{else}}—{{end}}</strong><small>已归档作者</small></div>
+        <div class="overview-card"><span>作品</span><strong>{{if .ArchiveOK}}{{.Archive.Posts}}{{else}}—{{end}}</strong><small>视频与图集</small></div>
+        <div class="overview-card"><span>媒体</span><strong>{{if .ArchiveOK}}{{.Archive.Media}}{{else}}—{{end}}</strong><small>索引中的媒体记录</small></div>
+        <div class="overview-card accent"><span>EdgeOne 已预热</span><strong>{{if .WarmStats}}{{.WarmStats.Cached}}{{else}}—{{end}}</strong><small>{{if .WarmStats}}{{if .WarmStats.Total}}覆盖 {{.WarmStats.CoveragePercent}}%{{else}}无登记媒体 URL{{end}}{{else if .Origin}}统计暂不可用{{else}}未配置 CDN{{end}}</small></div>
+      </div>
+      {{if not .ArchiveOK}}
+        <p class="notice error overview-notice">暂时无法读取归档数量，请刷新；若持续出现，请查看服务日志。</p>
+      {{else if not .Archive.Users}}
+        <p class="notice overview-notice">当前 SQLite 索引中没有作者。若刚启动，请等待扫描完成；若仍为空，请检查数据库路径和媒体盘挂载。</p>
+      {{end}}
+    </section>
+
+    <section aria-labelledby="scan-title">
+      <div class="section-intro">
+        <p class="eyebrow">01 / 媒体索引</p>
+        <h2 id="scan-title">手动扫描</h2>
+        <p>日常补录用增量扫描。重建前请确认媒体盘已挂载；全量重建会重新索引所有用户。</p>
+      </div>
+      <div class="section-body">
+        <div class="job">
+          <strong>{{if .Scan.Status}}{{.Scan.Name}} · {{.Scan.Status}}{{else}}暂无后台扫描记录{{end}}</strong>
+          {{if .Scan.At}}<small>{{.Scan.At}}</small>{{end}}
+          {{if .Scan.Detail}}<p>{{.Scan.Detail}}</p>{{end}}
+        </div>
+        <form class="actions" method="post" action="{{.Path}}" aria-labelledby="scan-title">
+          <input type="hidden" name="csrf" value="{{.CSRF}}">
+          <button type="submit" name="action" value="scan" {{if .Scan.Running}}disabled{{end}}>开始增量扫描</button>
+        </form>
+        <details>
+          <summary>全量重建选项</summary>
+          <p>仅在需要忽略目录变更记录时使用，不会删除磁盘上的媒体文件。</p>
+          <form class="actions" method="post" action="{{.Path}}" aria-label="确认全量重建">
+            <input type="hidden" name="csrf" value="{{.CSRF}}">
+            <button class="secondary" type="submit" name="action" value="rebuild" {{if .Scan.Running}}disabled{{end}}>确认全量重建索引</button>
+          </form>
+        </details>
+      </div>
+    </section>
+
+    <section class="cache-overview" aria-labelledby="cache-status-title">
+      <div class="section-intro">
+        <p class="eyebrow">02 / EdgeOne 状态</p>
+        <h2 id="cache-status-title">媒体缓存覆盖</h2>
+        <p>按本后台最近 7 天成功预热记录统计。它反映已确认可公开缓存的资源，不代表 EdgeOne 每个边缘节点的瞬时命中状态。</p>
+      </div>
+      <div class="section-body">
+        {{if .WarmStats}}
+          <div class="stat-grid" aria-label="EdgeOne 预热统计">
+            <div class="stat-card cached"><strong>{{.WarmStats.Cached}}</strong><span>已成功预热</span><small>近 7 天有成功记录</small></div>
+            <div class="stat-card pending"><strong>{{.WarmStats.Uncached}}</strong><span>待预热或复热</span><small>近 7 天无成功记录</small></div>
+            <div class="stat-card total"><strong>{{.WarmStats.Total}}</strong><span>登记媒体 URL</span><small>去重后统计</small></div>
+          </div>
+          {{if .WarmStats.LastSuccessText}}<p class="stats-note">最近成功预热：{{.WarmStats.LastSuccessText}}</p>{{end}}
+        {{else if .Origin}}
+          <p class="notice error">暂时无法读取 CDN 预热统计，请刷新或查看服务日志。</p>
+        {{else}}
+          <p class="notice">尚未配置 EdgeOne CDN 源地址，无法统计缓存覆盖。</p>
+        {{end}}
+      </div>
+    </section>
+
+    <section aria-labelledby="warm-title">
+      <div class="section-intro">
+        <p class="eyebrow">03 / 边缘缓存</p>
+        <h2 id="warm-title">CDN 分批预热</h2>
+        <p>只处理已登记的媒体地址。成功后 7 天内跳过，失败至少 1 小时后再尝试。预热会完整下载媒体，消耗带宽。</p>
+      </div>
+      <div class="section-body">
+        <p class="origin">{{if .Origin}}CDN：<code>{{.Origin}}</code>{{else}}未配置 CDN，请在服务端设置 <code>ADMIN_CDN_ORIGIN</code>。{{end}}</p>
+        <div class="job">
+          <strong>{{if .Warm.Status}}{{.Warm.Name}} · {{.Warm.Status}}{{else}}暂无预热批次{{end}}</strong>
+          {{if .Warm.At}}<small>{{.Warm.At}}</small>{{end}}
+          {{if .Warm.Detail}}<p>{{.Warm.Detail}}</p>{{end}}
+        </div>
+        <form class="actions" method="post" action="{{.Path}}" aria-labelledby="warm-title">
+          <input type="hidden" name="csrf" value="{{.CSRF}}">
+          <button type="submit" name="action" value="warm" {{if or .Warm.Running (not .Origin)}}disabled{{end}}>预热下一批（最多 {{.Settings.WarmBatch}} 个）</button>
+        </form>
+      </div>
+    </section>
+
+    <section aria-labelledby="settings-title">
+      <div class="section-intro">
+        <p class="eyebrow">04 / 运行参数</p>
+        <h2 id="settings-title">任务配置</h2>
+        <p>保存后立即生效，重启后保留。修改批量不会改变已启动的任务。</p>
+      </div>
+      <form class="section-body" method="post" action="{{.Path}}" aria-labelledby="settings-title">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <input type="hidden" name="action" value="settings">
+        <div class="field">
+          <label for="scan-minutes">自动扫描间隔（分钟）</label>
+          <input id="scan-minutes" name="scan_minutes" type="number" min="0" max="{{.MaxMinutes}}" value="{{.Settings.ScanMinutes}}" required aria-describedby="interval-hint">
+        </div>
+        <div class="field">
+          <label for="warm-minutes">自动预热间隔（分钟）</label>
+          <input id="warm-minutes" name="warm_minutes" type="number" min="0" max="{{.MaxMinutes}}" value="{{.Settings.WarmMinutes}}" required aria-describedby="interval-hint">
+        </div>
+        <p class="hint" id="interval-hint">设为 0 关闭对应的定时任务，手动操作不受影响。</p>
+        <div class="field">
+          <label for="warm-batch">每批最多 URL 数</label>
+          <input id="warm-batch" name="warm_batch" type="number" min="1" max="{{.MaxBatch}}" value="{{.Settings.WarmBatch}}" required aria-describedby="batch-hint">
+          <p class="hint" id="batch-hint">手动和定时预热都使用此上限。</p>
+        </div>
+        <button type="submit">保存任务配置</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>
+{{end}}

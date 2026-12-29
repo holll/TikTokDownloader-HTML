@@ -1,323 +1,106 @@
-/* ═══════════════════════════════════════════════════════════════
-   Desktop / large-screen archive UI
-   Loaded only for min-width: 1024px; the mobile UI stays untouched.
-   ═══════════════════════════════════════════════════════════════ */
+/* 桌面放映区、操作栏和作品信息各自占位，不遮挡媒体。 */
 @media (min-width: 1024px) {
-  :root {
-    --desk-paper: #f2eee6;
-    --desk-paper-bright: #faf7f0;
-    --desk-ink: #171614;
-    --desk-muted: #6f6a60;
-    --desk-rule: rgba(23, 22, 20, 0.14);
-    --desk-rule-strong: rgba(23, 22, 20, 0.32);
-    --desk-accent: #b4233f;
-    --desk-rail: 236px;
-    --desk-content: 1160px;
-    --desk-gutter: clamp(28px, 3.6vw, 64px);
-    --desk-reel-info: clamp(320px, 26vw, 380px);
-    --desk-serif: "Iowan Old Style", "Palatino Linotype", "Book Antiqua",
-      "Songti SC", STSong, "Noto Serif SC", "Source Han Serif SC", Georgia, serif;
-  }
-
-@media (min-width: 1024px) {
-  :root {
-    --desk-paper: #f2eee6;
-    --desk-paper-bright: #faf7f0;
-    --desk-ink: #171614;
-    --desk-muted: #6f6a60;
-    --desk-rule: rgba(23, 22, 20, 0.14);
-    --desk-rule-strong: rgba(23, 22, 20, 0.32);
-    --desk-accent: #b4233f;
-    --desk-rail: 236px;
-    --desk-content: 1160px;
-    --desk-gutter: clamp(28px, 3.6vw, 64px);
-    --desk-reel-info: clamp(320px, 26vw, 380px);
-    --desk-serif: "Iowan Old Style", "Palatino Linotype", "Book Antiqua",
-      "Songti SC", STSong, "Noto Serif SC", "Source Han Serif SC", Georgia, serif;
-  }
-
-  html {
-    scrollbar-gutter: stable;
-  }
-
-
-  /* ── Reel theater: media left, reading panel right ───────── */
   #reel-overlay {
-    width: 100vw;
-    height: 100dvh;
-    background: #0e0e0d;
+    --panel: clamp(304px, 24vw, 384px);
+    --desktop-rail: 76px;
+    --desktop-stage-top: 72px;
+    --desktop-stage-bottom: 48px;
   }
-  #reel-container {
-    height: 100%;
-  }
+  .reel-top { right: var(--panel); padding: 12px 24px 16px; }
   .reel-slide {
-    height: 100dvh;
     display: grid;
-    grid-template-columns: minmax(0, 1fr) var(--desk-reel-info);
-    grid-template-rows: minmax(0, 1fr);
-    align-items: stretch;
-    justify-content: stretch;
-    background: #0e0e0d;
-    overflow: hidden;
+    grid-template:
+      ".     .    details" var(--desktop-stage-top)
+      "stage rail details" minmax(0, 1fr)
+      ".     rail details" var(--desktop-stage-bottom)
+      / minmax(0, 1fr) var(--desktop-rail) var(--panel);
+    background: radial-gradient(ellipse at 42% 41%, #202025, #0b0b0e 72%);
   }
-  .reel-slide > video.reel-video,
-  .reel-slide > .reel-img-track {
-    grid-column: 1;
-    grid-row: 1;
+  .reel-slide > :is(video.reel-video, .reel-img-track) {
+    grid-area: stage;
     width: 100%;
     height: 100%;
     min-width: 0;
+    min-height: 0;
   }
   .reel-slide > video.reel-video {
+    display: block;
     object-fit: contain;
-    background: #0b0b0a;
+    pointer-events: none;
   }
-  .reel-slide > .reel-img-track {
-    background: #0b0b0a;
-  }
-  .reel-slide > .reel-info {
-    grid-column: 2;
-    grid-row: 1;
+  #reel-container .reel-slide > .reel-info {
+    grid-area: details;
     position: relative;
     inset: auto;
     align-self: stretch;
-    min-width: 0;
     display: flex;
     flex-direction: column;
-    padding: 96px 34px 34px;
-    background:
-      linear-gradient(180deg, rgba(255, 255, 255, 0.03), transparent 26%),
-      #121210;
-    border-left: 1px solid rgba(242, 238, 230, 0.13);
-    color: #f2eee6;
-    z-index: 2;
-    pointer-events: none;
+    justify-content: safe center;
+    min-width: 0;
+    min-height: 0;
+    overflow: auto;
+    padding: clamp(24px, 2.5vw, 40px);
+    border-inline-start: 1px solid #ffffff12;
+    background: linear-gradient(160deg, #202026, #151518 72%);
+    text-shadow: none;
+    pointer-events: auto;
   }
-  .reel-slide > .reel-info .reel-desktop-meta {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    margin: 0 0 28px;
-    color: rgba(242, 238, 230, 0.44);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", sans-serif;
-    font-size: 0.62rem;
-    line-height: 1.6;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
+  .reel-info > * { flex-shrink: 0; }
+  .reel-desktop-meta, .reel-desktop-hint {
+    display: block;
+    font-size: .8125rem;
+    color: #b8b8c1;
     font-variant-numeric: tabular-nums;
   }
-  .reel-slide > .reel-info .reel-desktop-meta::before {
-    content: "";
-    flex: 0 0 24px;
-    height: 1px;
-    background: var(--desk-accent);
+  .reel-desktop-meta { margin-bottom: 12px; color: #a3d8ce; }
+  .reel-author-btn { align-self: start; padding-inline: 0; font-size: clamp(1.25rem, 1rem + .5vw, 1.5rem); }
+  .reel-desc { -webkit-line-clamp: 8; line-height: 1.7; color: #eee; }
+  .reel-desktop-hint { padding-top: 16px; margin-top: 24px; border-top: 1px solid #ffffff20; }
+  .reel-slide > :is(.reel-media-status, .reel-playback-btn) { grid-area: stage; }
+  .reel-dots { left: calc((100% - var(--panel) - var(--desktop-rail)) / 2); bottom: 20px; }
+  .reel-actions {
+    grid-area: rail;
+    position: static;
+    align-self: end;
+    justify-self: center;
+    flex-flow: column nowrap;
+    gap: clamp(4px, 1.3vh, 12px);
+    width: auto;
+    margin-bottom: 16px;
   }
-  .reel-slide > .reel-info .reel-author-btn {
-    margin: auto 0 18px;
-    padding: 0;
-    min-height: 48px;
-    max-width: 100%;
-    align-items: center;
-    border: 0;
-    border-radius: 2px;
-    background: transparent;
-    color: #f2eee6;
-    font-family: var(--desk-serif);
-    font-size: 1.35rem;
-    font-weight: 600;
-    line-height: 1.25;
-    letter-spacing: -0.01em;
-    text-align: left;
-    pointer-events: auto;
+  .reel-progress { left: 20px; right: calc(var(--panel) + var(--desktop-rail) + 20px); }
+  @media (hover: hover) and (pointer: fine) {
+    .reel-progress input:hover { opacity: 1; }
+    .reel-progress input:hover + span { display: block; }
+    .reel-actions > button:hover { background-color: #ffffff26; }
+    .reel-author-btn:hover { text-decoration: underline; }
   }
-  .reel-slide > .reel-info .reel-author-initial {
-    flex: 0 0 38px;
-    width: 38px;
-    height: 38px;
-    font-size: 0.95rem;
-    border-radius: 2px;
-    border: 1px solid rgba(242, 238, 230, 0.24);
-    background: rgba(242, 238, 230, 0.08);
-    color: #f2eee6;
-  }
-  .reel-slide > .reel-info .reel-author-name {
-    overflow: visible;
-    text-overflow: clip;
-    white-space: normal;
-    overflow-wrap: anywhere;
-  }
-  .reel-slide > .reel-info .reel-author-hint {
-    color: #e7a1ae;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", sans-serif;
-    font-size: 0.64rem;
-    font-weight: 500;
-    letter-spacing: 0.08em;
-    opacity: 1;
-  }
-  .reel-slide > .reel-info .reel-desc {
-    margin: 0 0 20px;
-    color: rgba(242, 238, 230, 0.72);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", sans-serif;
-    font-size: 0.86rem;
-    line-height: 1.75;
-    letter-spacing: 0.01em;
-    opacity: 1;
-    -webkit-line-clamp: 6;
-    overflow-wrap: anywhere;
-  }
-  .reel-slide > .reel-info .reel-desc .hashtag {
-    color: #e7a1ae;
-  }
-  .reel-slide > .reel-info .reel-desktop-hint {
-    display: block;
-    margin: 0;
-    padding-top: 16px;
-    border-top: 1px solid rgba(242, 238, 230, 0.12);
-    color: rgba(242, 238, 230, 0.4);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", sans-serif;
-    font-size: 0.64rem;
-    line-height: 1.6;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
+  @media (max-height: 510px) {
+    #reel-overlay { --desktop-stage-top: 56px; }
+    .reel-top { padding-block: 6px; }
+    .reel-actions { margin-bottom: 8px; }
   }
 
-  /* Center media affordances in the media column, not the whole slide. */
-  .reel-slide > .reel-dots {
-    left: calc((100% - var(--desk-reel-info)) / 2);
-    bottom: 24px;
-    gap: 6px;
-  }
-  .reel-slide > .reel-media-status {
-    left: calc((100% - var(--desk-reel-info)) / 2);
-  }
-  .reel-slide > .reel-playback-btn {
-    left: calc((100% - var(--desk-reel-info)) / 2);
-    min-height: 44px;
-    border-radius: 2px;
-  }
-
-  /* Close and mute sit above the reading panel. */
-  #reel-mute-btn {
-    right: 20px;
-  }
-
-  /* Desktop author profile: a centered archive sheet on a scrim. */
-  #reel-overlay::before {
-    content: "";
-    position: fixed;
-    inset: 0;
-    width: 100vw;
-    z-index: 5;
-    background: rgba(5, 5, 4, 0.72);
-    opacity: 0;
-    visibility: hidden;
-    pointer-events: none;
-    transition: opacity 0.24s ease;
-  }
   #reel-overlay.reel-profile-open::before {
-    opacity: 1;
-    visibility: visible;
-    pointer-events: auto;
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+    background: rgb(0 0 0 / 70%);
   }
   .reel-profile {
-    position: absolute;
     inset: 50% auto auto 50%;
-    width: min(880px, calc(100% - 160px));
-    height: min(84dvh, 820px);
+    width: min(800px, 88%);
+    height: 88%;
     z-index: 6;
-    background: var(--desk-paper);
-    color: var(--desk-ink);
-    border: 1px solid rgba(242, 238, 230, 0.18);
-    border-radius: 4px;
-    box-shadow: 0 36px 90px rgba(0, 0, 0, 0.58);
-    transform: translate(-50%, -48%) scale(0.98);
+    border-radius: 16px;
+    overflow: hidden;
+    transform: translate(-50%, -48%);
     opacity: 0;
-    visibility: hidden;
-    pointer-events: none;
-    transition: transform 0.24s cubic-bezier(0.2, 0.7, 0.2, 1), opacity 0.24s ease;
   }
-  .reel-profile--visible {
-    visibility: visible;
+  .reel-profile--open { transform: translate(-50%, -50%); opacity: 1; }
+  .reel-profile-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  @media (prefers-reduced-motion: no-preference) {
+    .reel-profile { transition: transform .2s ease-out, opacity .2s; }
   }
-  .reel-profile--open {
-    transform: translate(-50%, -50%) scale(1);
-    opacity: 1;
-    pointer-events: auto;
-  }
-  .reel-profile--dragging {
-    transition: none;
-  }
-  .reel-profile-scroll {
-    background: var(--desk-paper);
-    scrollbar-color: rgba(23, 22, 20, 0.26) transparent;
-  }
-  .reel-profile-hero {
-    height: clamp(210px, 30dvh, 280px);
-  }
-  .reel-profile-avatar {
-    flex-basis: 82px;
-    width: 82px;
-    height: 82px;
-    font-size: 1.8rem;
-    border-radius: 2px;
-    border-color: rgba(242, 238, 230, 0.7);
-    background: rgba(23, 22, 20, 0.55);
-  }
-  .reel-profile-name {
-    font-family: var(--desk-serif);
-    font-size: clamp(1.6rem, 2.4vw, 2.15rem);
-    font-weight: 500;
-    line-height: 1.15;
-    letter-spacing: -0.015em;
-  }
-  .reel-profile-id {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", sans-serif;
-    font-size: 0.64rem;
-    letter-spacing: 0.14em;
-    text-transform: uppercase;
-  }
-  .reel-profile-sheet {
-    margin-top: -22px;
-    border-radius: 0;
-    padding: 22px 26px 30px;
-    background: var(--desk-paper);
-    box-shadow: none;
-  }
-  .reel-profile-stats {
-    padding-bottom: 14px;
-    border-bottom-color: var(--desk-rule);
-  }
-  .reel-profile-stat-value {
-    font-family: var(--desk-serif);
-    font-size: 1.7rem;
-    font-weight: 500;
-    color: var(--desk-ink);
-  }
-  .reel-profile-stat-label,
-  .reel-profile-works-head {
-    margin: 18px 0 12px;
-  }
-  .reel-profile-works-caption {
-    font-family: var(--desk-serif);
-    font-size: 1.15rem;
-    font-weight: 500;
-    color: var(--desk-ink);
-  }
-  .reel-profile-grid {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 4px;
-  }
-  .reel-profile-end {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", sans-serif;
-    font-size: 0.66rem;
-    letter-spacing: 0.08em;
-    color: var(--desk-muted);
-  }
-  .reel-profile-status {
-    font-size: 0.72rem;
-    letter-spacing: 0.04em;
-    color: var(--desk-muted);
-  }
-}
-
 }

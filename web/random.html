@@ -11,13 +11,25 @@
 <link rel="stylesheet" href="/css/desktop.css" media="(min-width: 1024px)">
 </head>
 <body class="page-random page-feed">
-<dialog id="reel-overlay" aria-label="Reel 全屏浏览" data-reel-auto-open data-reel-feed="random">
-  <div id="reel-container"></div>
+<dialog id="reel-overlay" aria-label="Reel 全屏浏览" closedby="closerequest" data-reel-auto-open data-reel-feed="random">
+  <header class="reel-top">
+    <button type="button" id="reel-settings-btn" class="reel-settings-btn" title="播放设置" aria-label="打开播放设置" aria-haspopup="dialog" aria-controls="reel-settings-panel" aria-expanded="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18M3 12h13M3 19h18"/></svg>
+    </button>
+    <nav class="reel-channels" aria-label="内容频道">
+      <a href="/">最新</a><a href="/random">推荐</a>
+    </nav>
+    <a href="/following?search=1" aria-label="搜索作者" title="搜索作者">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/></svg>
+    </a>
+  </header>
+  <div id="reel-toast" role="status" hidden></div>
+  <div id="reel-container" tabindex="0" role="region" aria-label="作品，上下切换，左右翻图" autofocus></div>
   <section class="reel-profile" id="reel-profile" aria-label="作者主页" aria-hidden="true" inert>
     <div class="reel-profile-scroll" id="reel-profile-scroll">
       <div class="reel-profile-hero">
         <div class="reel-profile-cover" id="reel-profile-cover" aria-hidden="true"></div>
-        <button type="button" class="reel-profile-back" id="reel-profile-back" title="返回 Reel" aria-label="返回 Reel">&#8249;</button>
+        <button type="button" class="reel-profile-back" id="reel-profile-back" title="返回 Reel" aria-label="返回 Reel"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 4-8 8 8 8"/></svg></button>
         <div class="reel-profile-identity">
           <div class="reel-profile-avatar" id="reel-profile-avatar" aria-hidden="true"></div>
           <div class="reel-profile-identity-text">
@@ -40,34 +52,26 @@
         <div class="reel-profile-grid" id="reel-profile-grid"></div>
          <div class="reel-profile-sentinel" id="reel-profile-sentinel" aria-hidden="true"></div>
         <p class="reel-profile-status" id="reel-profile-status" role="status" hidden></p>
-        <p class="reel-profile-end" id="reel-profile-end" hidden>已显示全部存档作品</p>
+        <p class="reel-profile-end" id="reel-profile-end" hidden>没有更多作品了</p>
       </div>
     </div>
   </section>
-  <button type="button" id="reel-mute-btn" title="静音切换" aria-label="切换静音">&#128263;</button>
+  <dialog id="reel-settings-panel" class="reel-settings-panel" aria-labelledby="reel-settings-title">
+    <div class="reel-settings-card">
+      <div class="reel-settings-head">
+        <h1 id="reel-settings-title">播放设置</h1>
+        <button type="button" class="reel-settings-close" id="reel-settings-close" aria-label="关闭播放设置">&times;</button>
+      </div>
+      <label class="reel-setting-row"><span><strong id="reel-autoplay-label">自动连播</strong><small id="reel-autoplay-hint">开启后播放下一条，关闭后循环当前视频</small></span><input id="reel-autoplay-toggle" type="checkbox" switch role="switch" aria-labelledby="reel-autoplay-label" aria-describedby="reel-autoplay-hint"></label>
+      <label class="reel-setting-row"><span><strong id="reel-muted-label">静音播放</strong><small id="reel-muted-hint">对当前及后续视频生效</small></span><input id="reel-muted-toggle" type="checkbox" switch role="switch" aria-labelledby="reel-muted-label" aria-describedby="reel-muted-hint"></label>
+    </div>
+  </dialog>
   <nav class="tab-bar reel-tab-bar" aria-label="主导航">
-    <a href="/" class="tab-item">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
-        <path d="M3 10.5 12 3l9 7.5V21a1 1 0 0 1-1 1h-5.5v-7h-5v7H4a1 1 0 0 1-1-1z"/>
-      </svg>
-      <span>首页</span>
-    </a>
-    <a href="/random" class="tab-item active" aria-current="page">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
-        <circle cx="12" cy="12" r="9"/>
-        <path d="M15.5 8.5l-2 5-5 2 2-5z"/>
-      </svg>
-      <span>推荐</span>
-    </a>
-    <a href="/following" class="tab-item">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
-        <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>
-        <circle cx="9" cy="7" r="4"/>
-        <path d="M22 21v-2a4 4 0 0 0-3-3.87"/>
-        <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
-      </svg>
-      <span>关注</span>
-    </a>
+    <a href="/" class="tab-item">首页</a>
+    <a href="/following" class="tab-item">关注</a>
+    <a href="/random" class="tab-item active" aria-current="page" aria-label="随机推荐" title="随机推荐"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h2c6 0 7 12 13 12h3m-3-3 3 3-3 3M3 18h2c2 0 3.5-1.6 5-3.8M14 9.8C15.5 7.6 16.5 6 18 6h3m-3-3 3 3-3 3"/></svg></a>
+    <a href="/?view=liked" class="tab-item">喜欢</a>
+    <a href="/?view=saved" class="tab-item">收藏</a>
   </nav>
 
   <div class="lightbox" id="lightbox">
@@ -83,6 +87,7 @@
 <script src="/js/media-utils.js"></script>
 <script src="/js/lightbox.js"></script>
 <script src="/js/app.js"></script>
+<script src="/js/reel-controls.js"></script>
 <script src="/js/reel.js"></script>
 
 </body>

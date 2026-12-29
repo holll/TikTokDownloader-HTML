@@ -13,6 +13,16 @@
   var reelExhausted = false;
   var reelErrored = false;
   var reelMuted = true;
+  var autoAdvanceEnabled = true;
+  var settingsBtn = null;
+  var settingsPanel = null;
+  var settingsCloseBtn = null;
+  var autoplayToggle = null;
+  var mutedToggle = null;
+  var settingsBackground = null;
+  var settingsFallback = false;
+  var settingsBackdropPressed = false;
+  var reelSettingsKey = 'tiktok-reel-settings-v1';
   var reelObserver = null;
   var reelGeneration = 0;
   var reelAbort = null;
@@ -25,18 +35,28 @@
   var reelBodyOverflow = '';
   var viewportResizeTimer = 0;
   var viewportResizeRaf = 0;
+  var scheduleReelVideoFit = null;
   var reelGestureBound = false;
   var reelGesture = null;
+  var pausedByUser = null;
+  var lastTap = null;
+  var localFeed = null;
+  var localAvatars = new Map();
+  var localTitle = '';
   var galleryTargets = new WeakMap();
   var reelScrollTimer = 0;
   var reelScrolling = false;
-  var pendingSlide = null;
+  var reelAutoScroll = null;
   var reelSettleBound = false;
   var wasHidden = false;
   var pendingAutoAdvance = null;
+  var reelStartPost = null;
+  var routeReturnInProgress = false;
+  var startPostStorageKey = 'reel-start-post-v1';
 
   // 作者主页状态：面板与 Reel 共用同一层，关闭后保留 Reel 会话。
   var PROFILE_PAGE = 18;
+  var profileEntryUid = '';
   var profileState = null;
   var profileGeneration = 0;
   var profileOpen = false;
@@ -48,7 +68,7 @@
   var overlayProfileLabel = '';
 
   // ── DOM 引用（页面加载后缓存） ──────────────────────────────────
-  var overlay, container, closeBtn = null, muteBtn;
+  var overlay, container;
   var profileEl, profileScrollEl, profileCoverEl, profileBackBtn, profileAvatarEl,
       profileNameEl, profileIdEl, profileWorksCountEl, profileStatusEl,
       profileGridEl, profileSentinelEl, profileMoreEl = null, profileEndEl;
@@ -56,10 +76,134 @@
   var profileScrollTimer = 0;
   var profileSupportsScrollEnd = false;
 
+  function loadReelSettings() {
+    try {
+      var saved = JSON.parse(localStorage.getItem(reelSettingsKey) || '{}');
+      if (typeof saved.autoAdvance === 'boolean') autoAdvanceEnabled = saved.autoAdvance;
+      if (typeof saved.muted === 'boolean') reelMuted = saved.muted;
+    } catch (err) {}
+  }
+
+  function saveReelSettings() {
+    try {
+      localStorage.setItem(reelSettingsKey, JSON.stringify({ autoAdvance: autoAdvanceEnabled, muted: reelMuted }));
+    } catch (err) {}
+  }
+
+  function setAutoAdvance(enabled) {
+    autoAdvanceEnabled = enabled;
+    if (!enabled) pendingAutoAdvance = null;
+
+    var activeVideo = activeSlide && activeSlide._reelVideo;
+    var shouldReplay = !enabled && activeVideo && activeVideo.ended && isReelOpen() &&
+      !document.hidden && !profileOpen && !profileRevealing && !profileClosing;
+    forEachReelVideo(function (video) { video.loop = !enabled; });
+    // The video may already have ended while the next page was loading.
+    if (shouldReplay) {
+      activeVideo.currentTime = 0;
+      playSlideVideo(activeSlide);
+    }
+    saveReelSettings();
+  }
+
+  function syncSettingsUI() {
+    if (autoplayToggle) autoplayToggle.checked = autoAdvanceEnabled;
+    if (mutedToggle) mutedToggle.checked = reelMuted;
+  }
+
+  function settingsAreOpen() {
+    return !!settingsPanel && settingsPanel.hasAttribute('open');
+  }
+
+  function finishSettingsClose() {
+    settingsBackdropPressed = false;
+    if (settingsBackground) {
+      settingsBackground.forEach(function (state) {
+        setInert(state.el, state.inert);
+        if (state.hidden === null) state.el.removeAttribute('aria-hidden');
+        else state.el.setAttribute('aria-hidden', state.hidden);
+      });
+      settingsBackground = null;
+    }
+    if (settingsBtn) {
+      settingsBtn.setAttribute('aria-expanded', 'false');
+      if (isReelOpen() && document.activeElement !== settingsBtn) settingsBtn.focus({ preventScroll: true });
+    }
+  }
+
+  function closeSettings() {
+    if (!settingsAreOpen()) return;
+    if (settingsFallback) settingsPanel.removeAttribute('open');
+    else settingsPanel.close();
+    finishSettingsClose();
+  }
+
+  function openSettings() {
+    if (!settingsPanel || !isReelOpen() || settingsAreOpen()) return;
+    if (settingsBackground) finishSettingsClose();
+    syncSettingsUI();
+    settingsBtn.focus({ preventScroll: true });
+    settingsFallback = typeof settingsPanel.showModal !== 'function' || typeof settingsPanel.close !== 'function';
+    if (settingsFallback) {
+      settingsPanel.setAttribute('role', 'dialog');
+      settingsPanel.setAttribute('aria-modal', 'true');
+      settingsPanel.setAttribute('open', '');
+      settingsCloseBtn.focus({ preventScroll: true });
+    } else {
+      settingsPanel.showModal();
+    }
+    // Some WebKit versions still focus underlying controls in nested dialogs.
+    settingsBackground = [];
+    for (var i = 0; i < overlay.children.length; i++) {
+      var el = overlay.children[i];
+      if (el === settingsPanel) continue;
+      settingsBackground.push({ el: el, inert: el.hasAttribute('inert'), hidden: el.getAttribute('aria-hidden') });
+      setInert(el, true);
+      el.setAttribute('aria-hidden', 'true');
+    }
+    settingsBtn.setAttribute('aria-expanded', 'true');
+  }
+
+  function handleSettingsKeydown(e) {
+    if (!settingsFallback || !settingsAreOpen()) return;
+    if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); closeSettings(); return; }
+    if (e.key !== 'Tab') return;
+    var focusables = settingsPanel.querySelectorAll('button:not([disabled]), input:not([disabled])');
+    if (!focusables.length) return;
+    var first = focusables[0], last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  }
+
   function initDOMRefs() {
     overlay   = document.getElementById('reel-overlay');
     container = document.getElementById('reel-container');
-    muteBtn   = document.getElementById('reel-mute-btn');
+    var viewParams = new URLSearchParams(location.search);
+    var view = viewParams.get('view');
+    var channels = overlay.querySelector('.reel-channels');
+    if (location.pathname === '/' && (view === 'liked' || view === 'saved')) {
+      localFeed = ReelControls.collection(view);
+      localTitle = view === 'liked' ? '喜欢' : '收藏';
+      document.title = '我的' + localTitle + ' · 抖音作品存档';
+      channels.textContent = '我的' + localTitle;
+      overlay.querySelectorAll('.tab-item').forEach(function (tab) {
+        var selected = new URLSearchParams(tab.search).get('view') === view;
+        tab.classList.toggle('active', selected);
+        if (selected) tab.setAttribute('aria-current', 'page');
+        else tab.removeAttribute('aria-current');
+      });
+    } else if (reelFeedMode() === 'user') {
+      channels.textContent = '作者作品';
+    } else {
+      channels.children[reelFeedMode() === 'random' ? 1 : 0].setAttribute('aria-current', 'page');
+    }
+    settingsBtn = document.getElementById('reel-settings-btn');
+    settingsPanel = document.getElementById('reel-settings-panel');
+    settingsCloseBtn = document.getElementById('reel-settings-close');
+    autoplayToggle = document.getElementById('reel-autoplay-toggle');
+    mutedToggle = document.getElementById('reel-muted-toggle');
+    loadReelSettings();
+    syncSettingsUI();
 
     profileEl           = document.getElementById('reel-profile');
     profileScrollEl     = document.getElementById('reel-profile-scroll');
@@ -102,6 +246,91 @@
     return !!overlay && (overlay.open === true || overlay.classList.contains('active'));
   }
 
+  function validLocalMediaURL(value, uid) {
+    if (typeof value !== 'string' || !value) return false;
+    var prefix = '/media/' + uid + '/';
+    try {
+      var parsed = new URL(value, window.location.href);
+      return parsed.origin === window.location.origin && parsed.pathname.indexOf(prefix) === 0;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  function validStartPost(post, uid) {
+    return !!(post && String(post.uid || uid) === String(uid) && Array.isArray(post.media) && post.media.length &&
+      post.media.every(function (media) {
+        return media && (media.type === 'image' || media.type === 'video') && validLocalMediaURL(media.url, uid) &&
+          ['poster', 'poster_url', 'thumbnail'].every(function (field) {
+            return !media[field] || validLocalMediaURL(media[field], uid);
+          });
+      }));
+  }
+
+  function consumeStartPost(uid) {
+    if (new URLSearchParams(window.location.search).get('view') !== 'reel') return null;
+    var raw = null;
+    try {
+      raw = sessionStorage.getItem(startPostStorageKey);
+      sessionStorage.removeItem(startPostStorageKey);
+    } catch (err) {
+      return null;
+    }
+    if (!raw) return null;
+    try {
+      var payload = JSON.parse(raw);
+      var post = payload && payload.post;
+      if (!validStartPost(post, uid)) return null;
+      delete post.avatar_url; // Wait for the current profile instead of trusting a stored URL.
+      return post;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function postKey(post) {
+    if (!post) return '';
+    return String(post.uid || '') + ':' + String(post.aweme_id || (post.media && post.media[0] && post.media[0].url) || '');
+  }
+
+  function appendUniquePosts(posts) {
+    var seen = new Set(reelPosts.map(postKey));
+    var unique = [];
+    (posts || []).forEach(function (post) {
+      var key = postKey(post);
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      unique.push(post);
+    });
+    reelPosts = reelPosts.concat(unique);
+    return unique;
+  }
+  function syncReelAvatars(avatars) {
+    container.querySelectorAll('.reel-avatar[data-avatar-uid]').forEach(function (button) {
+      var uid = button.dataset.avatarUid;
+      if (avatars.has(uid)) {
+        renderUserAvatar(button, button.textContent, uid, avatars.get(uid), { lazy: true, lowPriority: true });
+      }
+    });
+  }
+
+  function loadLocalFeedAvatars() {
+    if (!localFeed || !localFeed.length) return;
+    var generation = reelGeneration;
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    reelAbort = controller;
+    fetchJSON('/api/users', controller ? { signal: controller.signal } : undefined).then(function (users) {
+      if (generation !== reelGeneration || !Array.isArray(users)) return;
+      // Older saved works have no avatar; always take it from the current archive.
+      localAvatars = new Map(users.filter(Boolean).map(function (user) { return [user.uid, user.avatar_url]; }));
+      syncReelAvatars(localAvatars);
+    }).catch(function () {
+      // Avatar metadata must not prevent local works from playing.
+    }).finally(function () {
+      if (reelAbort === controller) reelAbort = null;
+    });
+  }
+
   // 桌面布局有自己的大屏界面；移动端保留自动全屏与左滑主页手势。
   function isDesktopLayout() {
     return !!(window.matchMedia && window.matchMedia('(min-width: 1024px)').matches);
@@ -132,13 +361,6 @@
   function authorName(post) {
     if (!post) return '作者';
     return post.nickname || post.uid || '作者';
-  }
-
-  function initialForName(name, uid) {
-    var source = String(name || uid || '').replace(/\s+/g, '');
-    if (!source) return '?';
-    var first = source.charAt(0);
-    return /[a-z]/i.test(first) ? first.toUpperCase() : first;
   }
 
   function postForSlide(slide) {
@@ -192,7 +414,7 @@
   function syncAuthorTabStops() {
     if (!container) return;
     var engaged = profileOpen || profileRevealing || profileClosing;
-    var buttons = container.querySelectorAll('.reel-author-btn');
+    var buttons = container.querySelectorAll('.reel-author-btn, .reel-actions button, .reel-progress input');
     for (var i = 0; i < buttons.length; i++) {
       var button = buttons[i];
       var slide = button.closest ? button.closest('.reel-slide') : null;
@@ -229,35 +451,20 @@
     syncAuthorTabStops();
   }
 
-  function releaseMediaRoot(root) {
+  function clearProfileImages(root) {
     if (!root) return;
-    var videos = root.querySelectorAll('video');
-    for (var i = 0; i < videos.length; i++) {
-      var video = videos[i];
-      if (!video.paused) video.pause();
-      video.removeAttribute('src');
-      video.removeAttribute('data-media-src');
-      try { video.load(); } catch (err) {}
-    }
-    var images = root.querySelectorAll('img');
-    for (var j = 0; j < images.length; j++) {
-      images[j].removeAttribute('src');
-      images[j].removeAttribute('data-src');
-    }
+    var images = root.querySelectorAll('img[src]');
+    for (var i = 0; i < images.length; i++) images[i].removeAttribute('src');
+    if (typeof root.replaceChildren === 'function') root.replaceChildren();
+    else root.textContent = '';
   }
 
   function releaseProfileCover() {
-    if (!profileCoverEl) return;
-    releaseMediaRoot(profileCoverEl);
-    if (typeof profileCoverEl.replaceChildren === 'function') profileCoverEl.replaceChildren();
-    else profileCoverEl.textContent = '';
+    clearProfileImages(profileCoverEl);
   }
 
   function clearProfileGrid() {
-    if (!profileGridEl) return;
-    releaseMediaRoot(profileGridEl);
-    if (typeof profileGridEl.replaceChildren === 'function') profileGridEl.replaceChildren();
-    else profileGridEl.textContent = '';
+    clearProfileImages(profileGridEl);
   }
 
   function abortProfileFetch() {
@@ -289,27 +496,21 @@
     if (!profileScrollEl || !profileGridEl) return;
     var rootRect = profileScrollEl.getBoundingClientRect();
     var keepDistance = Math.max(1, profileScrollEl.clientHeight || window.innerHeight || 1) * 3;
-    var media = profileGridEl.querySelectorAll('.reel-profile-tile img, .reel-profile-tile video');
+    var media = profileGridEl.querySelectorAll('[data-profile-src]');
+    // Read tile boxes before changing any media attributes. Offscreen tile
+    // contents may be skipped by content-visibility, but the tile has a box.
+    var near = [];
     for (var i = 0; i < media.length; i++) {
-      var el = media[i];
-      var rect = el.getBoundingClientRect();
-      var far = rect.bottom < rootRect.top - keepDistance || rect.top > rootRect.bottom + keepDistance;
+      var rect = media[i].parentElement.getBoundingClientRect();
+      near.push(rect.bottom >= rootRect.top - keepDistance && rect.top <= rootRect.bottom + keepDistance);
+    }
+    for (var j = 0; j < media.length; j++) {
+      var el = media[j];
       var src = el.getAttribute('src');
-      if (far && src) {
-        el.setAttribute('data-media-src', src);
+      if (!near[j] && src) {
         el.removeAttribute('src');
-        if (el.tagName === 'VIDEO') {
-          if (!el.paused) el.pause();
-          try { el.load(); } catch (err) {}
-        }
-      } else if (!far && !src) {
-        var deferred = el.getAttribute('data-media-src');
-        if (deferred) {
-          el.setAttribute('src', deferred);
-          if (el.tagName === 'VIDEO') {
-            try { el.load(); } catch (err) {}
-          }
-        }
+      } else if (near[j] && !src) {
+        el.setAttribute('src', el.dataset.profileSrc);
       }
     }
   }
@@ -324,12 +525,13 @@
   }
 
   function onProfileScroll(force) {
-    if (!profileScrollEl || !profileSentinelEl || !profileState || !profileState.hasMore) return;
-    if (!force) {
+    if (!profileScrollEl || !profileState) return;
+    if (force !== true) {
       scheduleProfileLoad();
       return;
     }
     syncProfileMediaWindow();
+    if (!profileSentinelEl || !profileState.hasMore) return;
     var distance = profileSentinelEl.getBoundingClientRect().top - profileScrollEl.getBoundingClientRect().bottom;
     if (distance < 480) loadProfilePage();
   }
@@ -358,6 +560,7 @@
     if (profileNameEl) profileNameEl.textContent = '作者主页';
     if (profileIdEl) profileIdEl.textContent = '';
     if (profileAvatarEl) profileAvatarEl.textContent = '';
+    renderProfileDetails(null);
     if (profileScrollEl) profileScrollEl.scrollTop = 0;
   }
 
@@ -371,23 +574,21 @@
     }
     if (!first) return;
 
+    var coverSrc = first.poster || first.poster_url || first.thumbnail || '';
     if (first.type === 'video') {
-      var video = document.createElement('video');
-      video.muted = true;
-      video.playsInline = true;
-      video.setAttribute('playsinline', '');
-      video.preload = 'metadata';
-      var poster = first.poster || first.poster_url || first.thumbnail || '';
-      if (poster) video.setAttribute('poster', poster);
-      video.src = first.url;
-      video.tabIndex = -1;
-      video.setAttribute('aria-hidden', 'true');
-      profileCoverEl.appendChild(video);
+      if (!coverSrc) return;
+      var videoPoster = document.createElement('img');
+      videoPoster.src = coverSrc;
+      videoPoster.alt = '';
+      videoPoster.decoding = 'async';
+      videoPoster.draggable = false;
+      videoPoster.setAttribute('aria-hidden', 'true');
+      profileCoverEl.appendChild(videoPoster);
       return;
     }
 
     var img = document.createElement('img');
-    img.src = first.url;
+    img.src = coverSrc || first.url;
     img.alt = '';
     img.decoding = 'async';
     img.draggable = false;
@@ -402,8 +603,17 @@
     var uid = post.uid || '';
     if (profileNameEl) profileNameEl.textContent = name;
     if (profileIdEl) profileIdEl.textContent = uid ? 'UID: ' + uid : '';
-    if (profileAvatarEl) profileAvatarEl.textContent = initialForName(name, uid);
+    if (profileAvatarEl) renderUserAvatar(profileAvatarEl, name, uid);
     if (profileWorksCountEl) profileWorksCountEl.textContent = '--';
+    var worksLink = profileEl.querySelector('.reel-profile-play');
+    if (worksLink) worksLink.remove();
+    if (uid && (uid !== reelUserId() || profileEntryUid)) {
+      worksLink = document.createElement('a');
+      worksLink.className = 'reel-profile-play';
+      worksLink.href = '/user/' + encodeURIComponent(uid);
+      worksLink.textContent = '播放全部';
+      profileEl.querySelector('.reel-profile-works-head').appendChild(worksLink);
+    }
     setProfileCover(post);
     if (profileScrollEl) profileScrollEl.scrollTop = 0;
 
@@ -505,6 +715,38 @@
     if (profileEndEl) profileEndEl.hidden = state.hasMore;
   }
 
+  function renderProfileDetails(profile) {
+    var stats = document.getElementById('reel-profile-stats');
+    if (!stats) return;
+    stats.querySelectorAll('[data-profile-count]').forEach(function (stat) { stat.remove(); });
+    var details = stats.parentElement.querySelector('.reel-profile-details');
+    if (details) details.remove();
+    if (!profile) return;
+    details = document.createElement('div');
+    details.className = 'reel-profile-details';
+    var counts = [['获赞', profile.total_favorited], ['关注', profile.following_count], ['粉丝', profile.follower_count]];
+    counts.forEach(function (pair) {
+      if (!Number.isSafeInteger(pair[1]) || pair[1] < 0) return;
+      var stat = document.createElement('div');
+      stat.className = 'reel-profile-stat';
+      stat.dataset.profileCount = '';
+      var value = document.createElement('span');
+      value.className = 'reel-profile-stat-value';
+      value.textContent = pair[1].toLocaleString('zh-CN');
+      var label = document.createElement('span');
+      label.className = 'reel-profile-stat-label';
+      label.textContent = pair[0];
+      stat.append(value, label);
+      stats.appendChild(stat);
+    });
+    if (typeof profile.signature === 'string' && profile.signature.trim()) {
+      var signature = document.createElement('p');
+      signature.textContent = profile.signature;
+      details.appendChild(signature);
+    }
+    if (details.childElementCount) stats.after(details);
+  }
+
   function loadProfilePage() {
     var state = profileState;
     if (!state || state.loading) return;
@@ -526,10 +768,19 @@
     fetchJSON(url, options).then(function (data) {
       if (profileState !== state || state.generation !== profileGeneration) return;
       var posts = data && Array.isArray(data.posts) ? data.posts : [];
-      if (data && data.nickname) {
-        var nickname = String(data.nickname);
-        if (profileNameEl) profileNameEl.textContent = nickname;
-        if (profileAvatarEl) profileAvatarEl.textContent = initialForName(nickname, state.uid);
+      var profile = data && data.profile;
+      var nickname = (profile && profile.nickname) || (data && data.nickname);
+      if (nickname && profileNameEl) profileNameEl.textContent = nickname;
+      if (profileIdEl && profile && profile.short_id) {
+        profileIdEl.textContent = '抖音号：' + profile.short_id;
+      }
+      if (offset === 0) {
+        if (profileAvatarEl) renderUserAvatar(profileAvatarEl, nickname, state.uid, profile && profile.avatar_url, { lowPriority: true });
+        renderProfileDetails(profile);
+        if (profileEntryUid) {
+          if (posts.length) setProfileCover(posts[0]);
+          document.title = (nickname || state.uid) + ' 的主页 · 抖音作品存档';
+        }
       }
       if (data && typeof data.total === 'number' && isFinite(data.total)) state.total = data.total;
       state.offset = offset + posts.length;
@@ -568,7 +819,7 @@
       if (tile) frag.appendChild(tile);
     }
     profileGridEl.appendChild(frag);
-    if (typeof window.observeLazy === 'function') window.observeLazy(profileGridEl);
+    syncProfileMediaWindow();
   }
 
   function buildProfileTile(post) {
@@ -593,31 +844,36 @@
     if (desc.length > 36) desc = desc.slice(0, 36) + '…';
     tile.setAttribute('aria-label', desc ? '作品：' + desc : '查看 ' + authorName(post) + ' 的作品');
     tile.addEventListener('click', function () {
-      if (typeof window.lbOpen === 'function') window.lbOpen(tile);
+      try {
+        var startPost = { ...post };
+        delete startPost.avatar_url;
+        sessionStorage.setItem(startPostStorageKey, JSON.stringify({ post: startPost }));
+      } catch (err) {}
+      window.location.href = '/user/' + encodeURIComponent(post.uid) + '?view=reel';
     });
 
-    if (first.type === 'video') {
-      var video = document.createElement('video');
-      video.muted = true;
-      video.playsInline = true;
-      video.setAttribute('playsinline', '');
-      video.preload = 'metadata';
-      var poster = first.poster || first.poster_url || first.thumbnail || '';
-      if (poster) video.setAttribute('poster', poster);
-      video.dataset.src = first.url;
-      video.setAttribute('aria-hidden', 'true');
-      tile.appendChild(video);
-    } else {
+    var isVideo = first.type === 'video';
+    var previewSrc = isVideo ? (first.poster || first.poster_url || first.thumbnail) : first.url;
+    if (previewSrc) {
       var img = document.createElement('img');
       img.alt = '';
       img.decoding = 'async';
       img.draggable = false;
-      img.dataset.src = first.url;
+      img.dataset.profileSrc = previewSrc;
       img.setAttribute('aria-hidden', 'true');
+      if (isVideo) img.addEventListener('error', function () {
+        if (!img.hasAttribute('src')) return;
+        tile.classList.add('reel-profile-tile--no-cover');
+        img.remove();
+      });
       tile.appendChild(img);
+    } else if (isVideo) {
+      // A video element can expose browser playback controls even without
+      // controls or autoplay. The tile stays static until the user opens it.
+      tile.classList.add('reel-profile-tile--no-cover');
     }
 
-    if (group.length > 1 || first.type === 'video') {
+    if (group.length > 1 || isVideo) {
       var badge = document.createElement('span');
       badge.className = 'reel-profile-badge';
       badge.setAttribute('aria-hidden', 'true');
@@ -647,13 +903,13 @@
     profileEl.classList.remove('reel-profile--dragging', 'reel-profile--open');
     if (desktop) {
       profileEl.style.transform = '';
-    } else {
+    } else if (!profileEntryUid) {
       setProfileOffset(profileWidth());
     }
     profileEl.setAttribute('aria-hidden', 'true');
     setInert(profileEl, true);
-    // 先让“屏幕外”/隐藏状态生效，再触发进入过渡。
-    if (typeof profileEl.getBoundingClientRect === 'function') profileEl.getBoundingClientRect();
+    // 仅从 Reel 打开时播放进入过渡，直达链接的首屏直接展示主页。
+    if (!profileEntryUid) profileEl.getBoundingClientRect();
     profileEl.classList.add('reel-profile--open');
     if (!desktop) profileEl.style.transform = 'translateX(0px)';
     profileEl.setAttribute('aria-hidden', 'false');
@@ -666,6 +922,14 @@
   function closeProfile() {
     if (!profileOpen || profileClosing || !profileEl) return;
     profileClosing = true;
+    if (profileEntryUid) {
+      if (document.referrer.split('?')[0] === window.location.origin + '/following' && window.history.length > 1) {
+        window.history.back();
+      } else {
+        window.location.replace('/following');
+      }
+      return;
+    }
     profileEl.classList.remove('reel-profile--open', 'reel-profile--dragging');
     if (isDesktopLayout()) {
       profileEl.style.transform = '';
@@ -852,14 +1116,14 @@
 
     if (overlay) {
       overlay.addEventListener('cancel', function (event) {
-        if (!profileOpen && !profileRevealing && !profileClosing) return;
         event.preventDefault();
+        if (!profileOpen && !profileRevealing && !profileClosing) return;
         if (profileOpen) closeProfile();
         else cancelProfileReveal();
       });
       // 桌面版主页是居中弹层；点击外层遮罩关闭，移动端仍用返回按钮/手势。
       overlay.addEventListener('click', function (event) {
-        if (!isDesktopLayout() || !profileOpen || profileClosing) return;
+        if (profileEntryUid || !isDesktopLayout() || !profileOpen || profileClosing) return;
         if (event.target === overlay) closeProfile();
       });
     }
@@ -891,24 +1155,53 @@
       overlay.setAttribute('open', '');
       reelBodyOverflow = document.body.style.overflow;
       document.body.style.overflow = 'hidden';
-      if (closeBtn) closeBtn.focus();
+      container.focus({ preventScroll: true });
+    }
+
+    if (scheduleReelVideoFit) scheduleReelVideoFit();
+    if (profileEntryUid) {
+      var returnLabel = '返回关注';
+      if (profileBackBtn) {
+        profileBackBtn.setAttribute('aria-label', returnLabel);
+        profileBackBtn.title = returnLabel;
+      }
+      openProfile({ uid: profileEntryUid });
+      return;
     }
 
     updateMuteBtn();
     if (container) container.scrollTop = 0;
+    if (reelStartPost) {
+      reelPosts = [reelStartPost];
+      renderSlides([reelStartPost]);
+      reelStartPost = null;
+    }
+    loadLocalFeedAvatars();
     loadMore(true);
   }
 
   // ── 关闭 Reel ─────────────────────────────────────────────────
   function closeReel() {
-    if (!overlay) return;
-    if (supportsNativeDialog() && overlay.open) overlay.close();
+    if (!isReelOpen()) return;
+    if (supportsNativeDialog()) overlay.close();
     else {
-      overlay.removeAttribute('open');
-      overlay.classList.remove('active');
       document.body.style.overflow = reelBodyOverflow;
-      cleanupReel();
-      restoreReelFocus();
+      finishReelClose();
+    }
+  }
+
+  function finishReelClose() {
+    if (routeReturnInProgress) return;
+    cleanupReel();
+    restoreReelFocus();
+    var params = new URLSearchParams(window.location.search);
+    var uid = reelUserId();
+    if (params.get('view') === 'reel' && uid) {
+      routeReturnInProgress = true;
+      window.location.replace('/user/' + encodeURIComponent(uid) + '?view=profile');
+    } else if (profileEntryUid) {
+      routeReturnInProgress = true;
+      window.location.replace('/following');
     }
   }
 
@@ -926,8 +1219,10 @@
     reelErrored = false;
     reelFeedOffset = 0;
     reelPosts = [];
+    localAvatars.clear();
     activeSlide = null;
-    pendingSlide = null;
+    clearReelAutoScroll();
+    pendingAutoAdvance = null;
     reelScrolling = false;
     if (reelScrollTimer) {
       clearTimeout(reelScrollTimer);
@@ -962,9 +1257,8 @@
     statusEl = null;
 
     if (overlay) { overlay.classList.remove('active'); overlay.removeAttribute('open'); }
-    if (closeBtn) closeBtn.classList.remove('reel-visible');
-    if (muteBtn) muteBtn.classList.remove('reel-visible');
-    if (!supportsNativeDialog()) document.body.style.overflow = reelBodyOverflow;
+    pausedByUser = lastTap = null;
+    closeSettings();
   }
 
   // ── 状态占位（加载 / 空 / 可重试错误） ─────────────────────────
@@ -1013,7 +1307,7 @@
     if (reelErrored && !force) return Promise.resolve();
 
     reelErrored = false;
-    showStatus('加载中...', null);
+    showStatus('加载中…', null);
 
     return fetchMore().then(function (result) {
       if (!result || result.stale || result.aborted) return;
@@ -1030,7 +1324,7 @@
 
       if (result.posts.length) renderSlides(result.posts);
       if (reelPosts.length === 0) {
-        showStatus('暂无内容', null);
+        showStatus(localFeed ? '本机还没有' + localTitle + '的作品' : '暂无作品', null);
         return;
       }
       updateMediaWindow();
@@ -1043,6 +1337,13 @@
       return Promise.resolve({ posts: [], stale: true });
     }
 
+    if (localFeed) {
+      var batch = localFeed.slice(reelFeedOffset, reelFeedOffset + REEL_LIMIT);
+      reelFeedOffset += batch.length;
+      reelExhausted = reelFeedOffset >= localFeed.length;
+      var uniqueBatch = appendUniquePosts(batch);
+      return Promise.resolve({ posts: uniqueBatch });
+    }
     var generation = reelGeneration;
     var controller = typeof AbortController === 'function' ? new AbortController() : null;
     reelAbort = controller;
@@ -1065,9 +1366,18 @@
           return { posts: [], stale: true };
         }
         var posts = (data && Array.isArray(data.posts)) ? data.posts : [];
+        if (feedMode === 'user') {
+          posts.forEach(function (post) {
+            post.uid = post.uid || userId;
+            post.nickname = post.nickname || data.nickname;
+          });
+          if (reelFeedOffset === 0 && reelPosts.length) {
+            syncReelAvatars(new Map([[userId, data && data.profile && data.profile.avatar_url]]));
+          }
+        }
         var total = (data && typeof data.total === 'number') ? data.total : null;
         var hasMore = data && data.has_more;
-        reelPosts = reelPosts.concat(posts);
+        var uniquePosts = appendUniquePosts(posts);
 
         if (feedMode === 'timeline' || feedMode === 'user') {
           reelFeedOffset += posts.length;
@@ -1079,7 +1389,7 @@
           // 随机流：短批、空批或总量已不超过单批上限时不再请求
           reelExhausted = true;
         }
-        return { posts: posts };
+        return { posts: uniquePosts };
       })
       .catch(function (err) {
         if (err && err.name === 'AbortError') {
@@ -1109,7 +1419,8 @@
       if (reelObserver) reelObserver.observe(slide);
     });
     container.appendChild(frag);
-    if (pendingAutoAdvance && pendingAutoAdvance === activeSlide) {
+    updateMuteBtn();
+    if (autoAdvanceEnabled && pendingAutoAdvance && pendingAutoAdvance === activeSlide) {
       var pending = pendingAutoAdvance;
       pendingAutoAdvance = null;
       advanceToNextSlide(pending);
@@ -1126,19 +1437,45 @@
     if (viewportResizeRaf) cancelAnimationFrame(viewportResizeRaf);
     viewportResizeRaf = requestAnimationFrame(function () {
       viewportResizeRaf = 0;
-      var slides = container.querySelectorAll('.reel-slide');
-      var idx = activeSlide ? Array.prototype.indexOf.call(slides, activeSlide) : Math.round(container.scrollTop / Math.max(container.clientHeight, 1));
-      if (idx < 0) idx = 0;
-      var oldSnap = container.style.scrollSnapType;
-      container.style.scrollSnapType = 'none';
-      container.scrollTop = idx * container.clientHeight;
-      requestAnimationFrame(function () {
-        requestAnimationFrame(function () {
-          container.style.scrollSnapType = oldSnap;
-          scheduleFallbackActive();
-        });
-      });
+      // The automatic transition already owns the scroll position. A mobile
+      // toolbar resize must not realign it to the outgoing active slide.
+      if (!isReelOpen() || reelScrolling) return;
+      if (activeSlide && !reelSlideIsAligned(activeSlide)) container.scrollTop = activeSlide.offsetTop;
+      scheduleFallbackActive();
     });
+  }
+
+  // Size only the painted video to the room above the tab. Keep the full
+  // video and slide layout boxes used by Huawei Browser and scroll snap.
+  function bindReelVideoFit() {
+    var tab = overlay && overlay.querySelector('.reel-tab-bar');
+    if (!container || !tab) return;
+    var frame = 0;
+    var previousScale;
+    function measure() {
+      frame = 0;
+      if (!isReelOpen()) return;
+      var reel = container.getBoundingClientRect();
+      var nav = tab.getBoundingClientRect();
+      if (!reel.height || !nav.height) return;
+      // Allow one CSS pixel for fractional snap/viewport coordinates.
+      var scale = Math.min(1, (nav.top - reel.top - 1) / reel.height);
+      if (scale <= 0 || scale === previousScale) return;
+      previousScale = scale;
+      overlay.style.setProperty('--reel-safe-video-scale', String(scale));
+    }
+    function schedule() {
+      if (!frame) frame = requestAnimationFrame(measure);
+    }
+    if (typeof ResizeObserver === 'function') {
+      var observer = new ResizeObserver(schedule);
+      observer.observe(container);
+      observer.observe(tab);
+    }
+    window.addEventListener('resize', schedule, { passive: true });
+    if (window.visualViewport) window.visualViewport.addEventListener('resize', schedule, { passive: true });
+    window.addEventListener('pageshow', schedule);
+    scheduleReelVideoFit = schedule;
   }
 
   function handleViewportResize() {
@@ -1151,14 +1488,33 @@
   }
 
   function handleReelKeydown(e) {
-    if (!isReelOpen() || supportsNativeDialog()) return;
+    if (!isReelOpen() || settingsAreOpen() || overlay.querySelector('.lightbox[open], .lightbox.active')) return;
+    if (!profileOpen && !profileRevealing && !profileClosing && activeSlide && !e.target.closest('input, textarea, select') && !e.metaKey && !e.altKey && !e.ctrlKey) {
+      if (e.key === ' ' && !e.target.closest('button, a')) {
+        e.preventDefault();
+        if (!e.repeat) togglePlayback(activeSlide);
+      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        var current = reelAutoScroll ? fallbackVisibleSlide() : activeSlide;
+        interruptReelAutoScroll();
+        var target = current && (e.key === 'ArrowDown' ? current.nextElementSibling : current.previousElementSibling);
+        if (target && !reelScrolling) scrollReelAxis(container, 'top', target.offsetTop);
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        var track = activeSlide.querySelector('.reel-img-track');
+        if (track) {
+          e.preventDefault();
+          finishGalleryGesture({ track: track, index: galleryIndex(track) }, e.key === 'ArrowLeft' ? -1 : 1);
+        }
+      }
+    }
+    if (supportsNativeDialog()) return;
     var profileEngaged = profileOpen || profileRevealing || profileClosing;
     if (e.key === 'Escape') {
       e.preventDefault();
       if (profileEngaged) {
         if (profileOpen) closeProfile();
         else cancelProfileReveal();
-      } else {
+      } else if (new URLSearchParams(location.search).get('view') === 'reel' && reelUserId()) {
         closeReel();
       }
       return;
@@ -1166,10 +1522,10 @@
     if (e.key !== 'Tab') return;
     var scope = profileEngaged && profileEl ? profileEl : overlay;
     if (!scope) return;
-    var focusables = Array.prototype.slice.call(scope.querySelectorAll('button:not([hidden]), [href], [tabindex]:not([tabindex="-1"])'))
+    var focusables = Array.prototype.slice.call(scope.querySelectorAll('button, input, [href], [tabindex]'))
       .filter(function (el) {
         if (!profileEngaged && el.closest && el.closest('.reel-profile')) return false;
-        return el.offsetParent !== null && !el.disabled;
+        return el.tabIndex >= 0 && el.getClientRects().length && !el.disabled && !el.closest('[inert]');
       });
     if (!focusables.length) return;
     var first = focusables[0], last = focusables[focusables.length - 1];
@@ -1216,6 +1572,7 @@
     var slide = document.createElement('div');
     slide.className = 'reel-slide';
     slide.dataset.idx = reelPosts.indexOf(post);
+    slide.setAttribute('aria-hidden', 'true');
 
     var media = post.media || [];
     var hasVideo = media.some(function (m) { return m.type === 'video'; });
@@ -1237,27 +1594,19 @@
     nick.tabIndex = -1;
     nick.setAttribute('aria-label', '查看 @' + name + ' 的主页');
 
-    var initial = document.createElement('span');
-    initial.className = 'reel-author-initial';
-    initial.setAttribute('aria-hidden', 'true');
-    initial.textContent = initialForName(name, post.uid);
-
-    var nameEl = document.createElement('span');
-    nameEl.className = 'reel-author-name';
-    nameEl.textContent = '@' + name;
-
-    var hint = document.createElement('span');
-    hint.className = 'reel-author-hint';
-    hint.setAttribute('aria-hidden', 'true');
-    hint.textContent = '主页 ›';
-
-    nick.appendChild(initial);
-    nick.appendChild(nameEl);
-    nick.appendChild(hint);
-    nick.addEventListener('click', function (event) {
-      event.stopPropagation();
-      openProfile(post, nick);
+    nick.textContent = '@' + name;
+    var avatar = document.createElement('button');
+    avatar.type = 'button';
+    avatar.className = 'reel-avatar';
+    avatar.tabIndex = -1;
+    avatar.setAttribute('aria-label', nick.getAttribute('aria-label'));
+    avatar.dataset.avatarUid = post.uid || '';
+    var avatarURL = localFeed ? localAvatars.get(post.uid) : post.avatar_url;
+    renderUserAvatar(avatar, name, post.uid, avatarURL, { lazy: true, lowPriority: true });
+    [avatar, nick].forEach(function (button) {
+      button.addEventListener('click', function () { openProfile(post, button); });
     });
+    if (media.length) ReelControls.buildActions(slide, post, avatar, toggleMute);
 
     var meta = document.createElement('div');
     meta.className = 'reel-desktop-meta';
@@ -1266,22 +1615,22 @@
 
     var desc = document.createElement('div');
     desc.className = 'reel-desc';
-    desc.innerHTML = highlightHashtags(post.desc);
+    if (post.desc) desc.innerHTML = highlightHashtags(post.desc);
 
     var desktopHint = document.createElement('div');
     desktopHint.className = 'reel-desktop-hint';
-    desktopHint.textContent = '滚动切换作品 · 点击作者打开主页';
+    desktopHint.textContent = '↑ ↓ 切换作品  ·  ' + (hasVideo ? '空格 播放 / 暂停' : '← → 切换图片');
 
     info.appendChild(meta);
     info.appendChild(nick);
-    info.appendChild(desc);
+    if (post.desc) info.appendChild(desc);
     info.appendChild(desktopHint);
     slide.appendChild(info);
 
     return slide;
   }
 
-  // 视频 slide（src 延迟到邻近时才分配）
+  // 视频 slide 使用普通 DOM video；视频由浏览器直接合成，Reel 只管理生命周期和自定义操作栏。
   function buildVideoSlide(slide, post) {
     var media = post.media || [];
     var videoMedia = null;
@@ -1292,15 +1641,19 @@
 
     var video = document.createElement('video');
     video.className = 'reel-video';
+    slide._reelVideo = video;
     video.dataset.reelSrc = videoMedia.url || '';
     video.muted = reelMuted;
     video.playsInline = true;
     video.setAttribute('playsinline', '');
     video.setAttribute('webkit-playsinline', '');
-    video.loop = false;
+    video.loop = !autoAdvanceEnabled;
     video.preload = 'metadata';
     var poster = videoMedia.poster || videoMedia.poster_url || videoMedia.thumbnail || '';
-    if (poster) video.setAttribute('poster', poster);
+    if (poster) {
+      video.dataset.reelPoster = poster;
+      video.setAttribute('poster', poster);
+    }
 
     var status = document.createElement('div');
     status.className = 'reel-media-status';
@@ -1311,32 +1664,34 @@
     var playback = document.createElement('button');
     playback.type = 'button';
     playback.className = 'reel-playback-btn';
-    playback.textContent = '点按播放';
+    playback.classList.add('is-play');
+    playback.innerHTML = '<svg aria-hidden="true" viewBox="0 0 48 52"><path d="M5 6Q5 0 11 3L44 22Q51 26 44 30L11 49Q5 52 5 46Z"/></svg><span>重试播放</span>';
     playback.setAttribute('aria-label', '播放视频');
     playback.hidden = true;
-    playback.addEventListener('click', function () {
-      var current = slide.querySelector('video.reel-video');
-      if (current && !current.paused) { current.pause(); } else { playSlideVideo(slide); }
-    });
+    playback.addEventListener('click', function () { togglePlayback(slide); });
     if (window.MediaRuntime) {
       MediaRuntime.bindStatus(video, status, function () { showPlaybackFallback(slide, true); }, { waitForFrame: true });
     }
     video.addEventListener('ended', function () {
-      if (slide !== activeSlide || !isReelOpen() || document.hidden) return;
+      if (slide !== activeSlide || !isReelOpen() || document.hidden || !autoAdvanceEnabled) return;
+      if (reelScrolling || reelGesture || !slide.nextElementSibling && reelExhausted) { showPlaybackFallback(slide, false); return; }
       advanceToNextSlide(slide);
     });
     video.addEventListener('playing', function () {
       if (!window.MediaRuntime) setVideoStatus(slide, '', false);
       var btn = slide.querySelector('.reel-playback-btn');
-      if (btn && slide === activeSlide) { btn.hidden = true; }
+      if (btn && slide === activeSlide) btn.hidden = true;
     });
     video.addEventListener('pause', function () {
       var btn = slide.querySelector('.reel-playback-btn');
-      if (btn && slide === activeSlide && !video.ended) { btn.textContent = '点按播放'; btn.setAttribute('aria-label', '播放视频'); btn.hidden = false; }
+      if (btn && slide === activeSlide && video.paused && !video.ended && !video.error && !document.hidden && !profileOpen && !profileRevealing) {
+        showPlaybackFallback(slide, false);
+      }
     });
     slide.appendChild(video);
     slide.appendChild(status);
     slide.appendChild(playback);
+    ReelControls.bindProgress(slide, video);
     slide.dataset.type = 'video';
   }
 
@@ -1380,6 +1735,8 @@
     wrap.className = 'reel-dots';
     wrap.setAttribute('role', 'group');
     wrap.setAttribute('aria-label', '第 1 张，共 ' + count + ' 张');
+    wrap.dataset.page = '1 / ' + count;
+    if (count > 12) return wrap;
     for (var i = 0; i < count; i++) {
       var dot = document.createElement('div');
       dot.className = 'reel-dot' + (i === 0 ? ' active' : '');
@@ -1401,10 +1758,12 @@
       rafId = 0;
       var idx = galleryIndex(track);
       if (idx === lastIndex) return;
-      allDots[lastIndex].classList.remove('active');
-      allDots[idx].classList.add('active');
+      if (allDots.length) {
+        allDots[lastIndex].classList.remove('active');
+        allDots[idx].classList.add('active');
+      }
+      dots.dataset.page = (idx + 1) + ' / ' + track.children.length;
       lastIndex = idx;
-      dots.setAttribute('aria-label', '第 ' + (idx + 1) + ' 张，共 ' + allDots.length + ' 张');
     }
 
     function settleGallery(force) {
@@ -1421,7 +1780,9 @@
         track.classList.remove('reel-img-track--dragging');
       }
       clearTimeout(settleTimer);
-      if (slide === activeSlide) syncGalleryMedia(track, galleryIndex(track), 1);
+      var current = galleryIndex(track);
+      dots.setAttribute('aria-label', '第 ' + (current + 1) + ' 张，共 ' + track.children.length + ' 张');
+      if (slide === activeSlide) syncGalleryMedia(track, current, 1);
     }
 
     function scheduleSettle() {
@@ -1433,6 +1794,7 @@
       if (!rafId) rafId = requestAnimationFrame(syncDotsNow);
       if (!reelGesture || reelGesture.track !== track) scheduleSettle();
     }, { passive: true });
+    if ('onscrollsnapchange' in track) track.addEventListener('scrollsnapchange', function () { settleGallery(false); });
     track.addEventListener('scrollend', function () { settleGallery(false); }, { passive: true });
     track.addEventListener('reelgallerysettle', function () {
       scheduleSettle();
@@ -1462,16 +1824,16 @@
     if (!slide) return;
     var priority = distance === 0 ? 'auto' : distance === 1 ? 'auto' : 'metadata';
 
-    var video = slide.querySelector('video.reel-video');
+    var video = slide._reelVideo;
     if (video) {
       var videoSrc = video.getAttribute('data-reel-src');
+      var poster = video.dataset.reelPoster;
+      if (poster && video.getAttribute('poster') !== poster) video.setAttribute('poster', poster);
       video.preload = priority;
       if (videoSrc && video.getAttribute('src') !== videoSrc) {
         video.muted = reelMuted;
         video.setAttribute('src', videoSrc);
         if (priority === 'auto') video.load();
-      } else if (priority === 'auto' && video.readyState < 3) {
-        video.load();
       }
       return;
     }
@@ -1482,15 +1844,15 @@
 
   function releaseSlideMedia(slide) {
     if (!slide) return;
-
     var playback = slide.querySelector('.reel-playback-btn');
     if (playback) playback.hidden = true;
-    var videos = slide.querySelectorAll('video');
-    for (var i = 0; i < videos.length; i++) {
-      if (!videos[i].paused) videos[i].pause();
-      if (videos[i].hasAttribute('src')) {
-        videos[i].removeAttribute('src');
-        videos[i].load();
+    var video = slide._reelVideo;
+    if (video) {
+      if (!video.paused) video.pause();
+      if (video.hasAttribute('src')) {
+        video.removeAttribute('src');
+        video.removeAttribute('poster');
+        video.load();
       }
     }
 
@@ -1513,13 +1875,50 @@
     }
   }
 
-  function settleReelSlide() {
+  function reelSlideIsAligned(slide) {
+    return !!slide && slide.parentElement === container && Math.abs(container.scrollTop - slide.offsetTop) <= 2;
+  }
+
+  function clearReelAutoScroll() {
+    if (!reelAutoScroll) return;
+    clearTimeout(reelAutoScroll.timer);
+    container.style.scrollSnapType = reelAutoScroll.snapType;
+    reelAutoScroll = null;
+  }
+
+  function interruptReelAutoScroll() {
+    if (!reelAutoScroll) return;
+    // Cancel the running smooth scroll before handing the scroller back to input.
+    container.scrollTop = container.scrollTop;
+    clearReelAutoScroll();
+    settleReelSlide();
+  }
+
+  function finishReelAutoScroll(force) {
+    var target = reelAutoScroll.target;
+    if (target.parentElement === container && !reelSlideIsAligned(target)) {
+      if (!force) return;
+      // One bounded correction if smooth scrolling was interrupted or its
+      // pixel destination changed when the mobile viewport resized.
+      container.scrollTop = target.offsetTop;
+    }
+    clearReelAutoScroll();
+    settleReelSlide(target);
+    if (activeSlide !== target && activeSlide && activeSlide._reelVideo && activeSlide._reelVideo.ended) {
+      showPlaybackFallback(activeSlide, false);
+    }
+  }
+
+  function settleReelSlide(snapped) {
     if (!container || !isReelOpen()) return;
+    if (reelAutoScroll) {
+      finishReelAutoScroll(false);
+      return;
+    }
     if (reelScrollTimer) { clearTimeout(reelScrollTimer); reelScrollTimer = 0; }
     reelScrolling = false;
-    var slide = fallbackVisibleSlide() || pendingSlide;
-    pendingSlide = null;
-    if (slide && slide.isConnected && container.contains(slide)) activateSlide(slide);
+    var slide = reelSlideIsAligned(snapped) ? snapped : fallbackVisibleSlide();
+    if (slide) activateSlide(slide);
   }
 
   function markReelScrolling() {
@@ -1547,17 +1946,18 @@
     if (reelSettleBound || !container) return;
     reelSettleBound = true;
     container.addEventListener('scroll', markReelScrolling, { passive: true });
-    if ('onscrollend' in container) container.addEventListener('scrollend', settleReelSlide, { passive: true });
+    container.addEventListener('wheel', interruptReelAutoScroll, { passive: true });
+    if ('onscrollend' in container) container.addEventListener('scrollend', function (event) {
+      if (event.target === container) settleReelSlide();
+    }, { passive: true });
     if ('onscrollsnapchanging' in container) {
       container.addEventListener('scrollsnapchanging', function (event) {
-        pendingSlide = event.snapTargetBlock || pendingSlide;
-        prewarmSlide(pendingSlide);
+        if (event.target === container) prewarmSlide(event.snapTargetBlock);
       }, { passive: true });
     }
     if ('onscrollsnapchange' in container) {
       container.addEventListener('scrollsnapchange', function (event) {
-        pendingSlide = event.snapTargetBlock || pendingSlide;
-        settleReelSlide();
+        if (event.target === container) settleReelSlide(event.snapTargetBlock);
       }, { passive: true });
     }
   }
@@ -1565,11 +1965,9 @@
   function resumeActiveSlide() {
     if (!isReelOpen() || profileOpen || profileRevealing) return;
     if (!activeSlide || !activeSlide.isConnected || !container || !container.contains(activeSlide)) return;
-    pendingSlide = null;
-    reelScrolling = false;
+    if (reelScrolling) return;
     updateMediaWindow();
-    pauseAllVideos();
-    if (prefersReducedMotion()) showPlaybackFallback(activeSlide, false);
+    if (pausedByUser === activeSlide || prefersReducedMotion()) showPlaybackFallback(activeSlide, false);
     else playSlideVideo(activeSlide);
   }
 
@@ -1635,13 +2033,30 @@
     if (reelGestureBound || !container) return;
     reelGestureBound = true;
 
+    // Wait only for a possible second tap, never pause underneath a heart animation.
+    function tap(slide, x, y) {
+      if (slide !== activeSlide || !slide.dataset.type || reelScrolling || profileOpen || settingsAreOpen()) return;
+      if (lastTap && lastTap.slide === slide && Math.hypot(x - lastTap.x, y - lastTap.y) < 48) {
+        lastTap = null;
+        ReelControls.doubleTap(slide, postForSlide(slide), x, y);
+        return;
+      }
+      var pending = lastTap = { slide: slide, x: x, y: y };
+      setTimeout(function () {
+        if (lastTap !== pending) return;
+        lastTap = null;
+        if (!settingsAreOpen() && !profileRevealing && !reelGesture) togglePlayback(slide);
+      }, 230);
+    }
+
     function begin(target, x, y, id, captureTarget) {
       resetReelGesture(true);
       if (!target || !isReelOpen()) return null;
+      interruptReelAutoScroll();
       var track = target.querySelector('.reel-img-track');
       if (track && track.children.length < 2) track = null;
       var gesture = {
-        id: id, x: x, y: y, slide: target, track: track, axis: null, frame: 0,
+        id: id, x: x, y: y, start: performance.now(), slide: target, track: track, axis: null, frame: 0,
         left: track ? track.scrollLeft : 0,
         width: track ? Math.max(1, track.clientWidth) : 1,
         index: track ? galleryIndex(track) : 0
@@ -1655,6 +2070,7 @@
 
     function move(gesture, x, y) {
       if (!gesture || reelGesture !== gesture) return;
+      if (Math.hypot(x - gesture.x, y - gesture.y) > 10) gesture.moved = true;
       gesture.axis = gesture.axis || classifySwipe(gesture, { x: x, y: y });
       if (gesture.profileDrag) {
         updateProfileReveal(gesture, x);
@@ -1685,9 +2101,9 @@
       var dy = y - gesture.y;
       if (cancelled) {
         if (gesture.profileDrag) { resetReelGesture(true); return; }
+        reelGesture = null;
         if (gesture.axis === 'horizontal' && gesture.track) finishGalleryGesture(gesture, 0);
         else if (gesture.track) gesture.track.dispatchEvent(new Event('reelgallerysettle'));
-        reelGesture = null;
         return;
       }
       if (gesture.profileDrag) {
@@ -1696,6 +2112,9 @@
         return;
       }
       resetReelGesture(false);
+      if (!axis && !gesture.moved && Math.hypot(dx, dy) < 10 && performance.now() - gesture.start < 450) {
+        tap(gesture.slide, x, y);
+      }
       if (axis === 'horizontal' && gesture.track) {
         finishGalleryGesture(gesture, Math.abs(dx) > 30 ? (dx < 0 ? 1 : -1) : 0);
         return;
@@ -1710,7 +2129,8 @@
 
     if (typeof PointerEvent === 'function') {
       container.addEventListener('pointerdown', function (e) {
-        if (!e.isPrimary || e.button !== 0) return;
+        if (!e.isPrimary) { resetReelGesture(true); return; }
+        if (e.button !== 0) return;
         var target = e.target.closest('.reel-slide');
         if (!target || e.target.closest('button, a, input, select, textarea')) return;
         begin(target, e.clientX, e.clientY, e.pointerId, container);
@@ -1734,7 +2154,7 @@
     }
 
     container.addEventListener('touchstart', function (e) {
-      if (e.touches.length !== 1) return;
+      if (e.touches.length !== 1) { resetReelGesture(true); return; }
       var touch = e.touches[0];
       var target = e.target.closest('.reel-slide');
       if (!target || e.target.closest('button, a, input, select, textarea')) return;
@@ -1763,18 +2183,20 @@
   function activateSlide(slide) {
     if (!slide || !slide.isConnected || !container || !container.contains(slide)) return;
     if (profileOpen || profileRevealing) return;
-    if (slide === activeSlide && activeSlide) return;
-    if (activeSlide && activeSlide !== slide) {
+    if (slide === activeSlide) return;
+    if (activeSlide) {
       var playback = activeSlide.querySelector('.reel-playback-btn');
-      if (playback) {
-        if (document.activeElement === playback && closeBtn) closeBtn.focus({ preventScroll: true });
-        playback.hidden = true;
-      }
+      if (playback) playback.hidden = true;
+      if (activeSlide.contains(document.activeElement)) container.focus({ preventScroll: true });
+      activeSlide.setAttribute('aria-hidden', 'true');
     }
     activeSlide = slide;
+    pausedByUser = lastTap = null;
+    slide.removeAttribute('aria-hidden');
     syncAuthorTabStops();
     pauseAllVideos();
     updateMediaWindow();
+    if (window.ReelControls && ReelControls.resetProgress) ReelControls.resetProgress(activeSlide);
     if (prefersReducedMotion()) showPlaybackFallback(activeSlide, false);
     else playSlideVideo(activeSlide);
     maybeLoadMore();
@@ -1800,12 +2222,8 @@
     reelFallbackRaf = requestAnimationFrame(function () {
       reelFallbackRaf = 0;
       var slide = fallbackVisibleSlide();
-      if (reelScrolling) {
-        pendingSlide = slide;
-        prewarmSlide(slide);
-      } else {
-        activateSlide(slide);
-      }
+      if (!activeSlide && !reelScrolling) activateSlide(slide);
+      else prewarmSlide(slide);
     });
   }
 
@@ -1824,20 +2242,15 @@
     reelObserver = new IntersectionObserver(function (entries) {
       var entering = null;
       entries.forEach(function (entry) {
-        if (entry.isIntersecting && (!entering || entry.intersectionRatio >= entering.intersectionRatio)) entering = entry;
+        if (entry.isIntersecting && entry.intersectionRatio >= 0.6 && (!entering || entry.intersectionRatio >= entering.intersectionRatio)) entering = entry;
         else if (!entry.isIntersecting) {
-          var leavingVideo = entry.target.querySelector('video');
+          var leavingVideo = entry.target._reelVideo;
           if (leavingVideo) leavingVideo.pause();
         }
       });
-      if (entering) {
-        if (reelScrolling) {
-          pendingSlide = entering.target;
-          prewarmSlide(entering.target);
-        } else {
-          activateSlide(entering.target);
-        }
-      }
+      if (!entering) return;
+      if (!activeSlide && !reelScrolling) activateSlide(fallbackVisibleSlide());
+      else prewarmSlide(entering.target);
     }, { threshold: 0.6, root: container });
   }
 
@@ -1854,8 +2267,15 @@
       }
       return;
     }
-    var height = container.clientHeight || window.innerHeight || 1;
-    scrollReelAxis(container, 'top', next.offsetTop || ((idx + 1) * height));
+    if (reelAutoScroll || reelGesture) return;
+    // During programmatic motion only one mechanism may choose the destination.
+    // Restore native snapping as soon as the target is reached, or input takes over.
+    reelAutoScroll = { target: next, snapType: container.style.scrollSnapType };
+    reelScrolling = true;
+    container.style.scrollSnapType = 'none';
+    prewarmSlide(next);
+    reelAutoScroll.timer = setTimeout(function () { finishReelAutoScroll(true); }, 900);
+    scrollReelAxis(container, 'top', next.offsetTop);
   }
 
   function maybeLoadMore() {
@@ -1868,29 +2288,46 @@
   // ── 静音切换 ──────────────────────────────────────────────────
   function toggleMute() {
     reelMuted = !reelMuted;
-    if (container) {
-      var videos = container.querySelectorAll('video');
-      for (var i = 0; i < videos.length; i++) {
-        videos[i].muted = reelMuted;
-      }
-    }
+    forEachReelVideo(function (video) { video.muted = reelMuted; });
+    syncSettingsUI();
+    saveReelSettings();
     updateMuteBtn();
   }
 
   function updateMuteBtn() {
-    if (!muteBtn) return;
-    muteBtn.textContent = reelMuted ? '\uD83D\uDD07' : '\uD83D\uDD0A';
-    muteBtn.title = reelMuted ? '取消静音' : '静音';
-    muteBtn.setAttribute('aria-label', reelMuted ? '取消静音' : '静音');
+    if (!container) return;
+    container.classList.toggle('is-muted', reelMuted);
+    container.querySelectorAll('.action-sound').forEach(function (button) {
+      button.title = reelMuted ? '取消静音' : '静音';
+      button.setAttribute('aria-label', button.title);
+    });
+  }
+
+  function togglePlayback(slide) {
+    if (!slide || slide !== activeSlide || reelScrolling || profileOpen || document.hidden) return;
+    lastTap = null;
+    var video = slide._reelVideo;
+    if (!video) return;
+    if (video.paused) {
+      pausedByUser = null;
+      playSlideVideo(slide);
+    } else {
+      pausedByUser = slide;
+      video.pause();
+      showPlaybackFallback(slide, false);
+    }
   }
 
   // ── 工具 ──────────────────────────────────────────────────────
-  function pauseAllVideos() {
+  function forEachReelVideo(fn) {
     if (!container) return;
-    var videos = container.querySelectorAll('video');
-    for (var i = 0; i < videos.length; i++) {
-      if (!videos[i].paused) videos[i].pause();
-    }
+    Array.prototype.forEach.call(container.children, function (slide) {
+      if (slide._reelVideo) fn(slide._reelVideo);
+    });
+  }
+
+  function pauseAllVideos() {
+    forEachReelVideo(function (video) { if (!video.paused) video.pause(); });
   }
 
   function pausePageVideos() {
@@ -1912,17 +2349,20 @@
     if (!isReelOpen() || slide !== activeSlide) return;
     var btn = slide.querySelector('.reel-playback-btn');
     if (!btn) return;
-    btn.textContent = retry ? '无法播放，重试' : '点按播放';
+    btn.classList.toggle('is-play', !retry);
     btn.setAttribute('aria-label', retry ? '重试播放视频' : '播放视频');
     btn.hidden = false;
-    setVideoStatus(slide, retry ? '视频暂时无法播放' : '点击按钮开始播放', true);
+    setVideoStatus(slide, '', false);
   }
 
   function playSlideVideo(slide) {
-    if (!slide || slide !== activeSlide) return;
-    var video = slide.querySelector('video.reel-video');
+    if (!slide || slide !== activeSlide || document.hidden || profileOpen || profileRevealing) return;
+    var video = slide._reelVideo;
     if (!video) return;
     if (video.error) video.load();
+    var playback = slide.querySelector('.reel-playback-btn');
+    if (document.activeElement === playback) container.focus({ preventScroll: true });
+    playback.hidden = true;
     video.muted = reelMuted;
     if (video.readyState < 2) setVideoStatus(slide, '正在加载视频…', true);
     var generation = reelGeneration;
@@ -1938,7 +2378,7 @@
         if (generation !== reelGeneration || !isReelOpen() || slide !== activeSlide) return;
         var btn = slide.querySelector('.reel-playback-btn');
         if (btn) {
-          if (document.activeElement === btn && closeBtn) closeBtn.focus({ preventScroll: true });
+          if (video.paused) return;
           btn.hidden = true;
         }
         if (!window.MediaRuntime) setVideoStatus(slide, '', false);
@@ -1953,17 +2393,41 @@
   // ── DOM 就绪后绑定按钮 ─────────────────────────────────────────
   document.addEventListener('DOMContentLoaded', function () {
     initDOMRefs();
+    if (new URLSearchParams(window.location.search).get('view') === 'profile') profileEntryUid = reelUserId();
+    if (new URLSearchParams(window.location.search).get('view') === 'reel') reelStartPost = consumeStartPost(reelUserId());
+    if (profileEntryUid) {
+      window.addEventListener('pageshow', function (event) {
+        if (event.persisted) profileClosing = false;
+      });
+    }
     bindProfileEvents();
     resetProfileImmediate();
     bindReelSettleEvents();
+    bindReelVideoFit();
     bindVisibilityLifecycle();
     bindReelGesture();
 
     var openBtn = document.getElementById('reel-open-btn');
     if (openBtn) openBtn.addEventListener('click', openReel);
-    if (closeBtn) closeBtn.addEventListener('click', closeReel);
-    if (muteBtn)  muteBtn.addEventListener('click', toggleMute);
-
+    if (settingsBtn) settingsBtn.addEventListener('click', openSettings);
+    if (settingsCloseBtn) settingsCloseBtn.addEventListener('click', closeSettings);
+    if (settingsPanel) {
+      settingsPanel.addEventListener('pointerdown', function (e) { settingsBackdropPressed = e.target === settingsPanel; });
+      settingsPanel.addEventListener('pointercancel', function () { settingsBackdropPressed = false; });
+      settingsPanel.addEventListener('click', function (e) {
+        if (e.target === settingsPanel && (settingsBackdropPressed || typeof PointerEvent !== 'function')) closeSettings();
+        settingsBackdropPressed = false;
+      });
+      settingsPanel.addEventListener('close', function () {
+        if (!settingsAreOpen() && settingsBackground) finishSettingsClose();
+      });
+      document.addEventListener('focusin', function (e) {
+        if (settingsAreOpen() && !settingsPanel.contains(e.target)) settingsCloseBtn.focus({ preventScroll: true });
+      });
+    }
+    if (autoplayToggle) autoplayToggle.addEventListener('change', function () { setAutoAdvance(autoplayToggle.checked); });
+    if (mutedToggle) mutedToggle.addEventListener('change', function () { if (mutedToggle.checked !== reelMuted) toggleMute(); });
+    document.addEventListener('keydown', handleSettingsKeydown);
     document.addEventListener('keydown', handleReelKeydown);
     window.addEventListener('resize', handleViewportResize, { passive: true });
     window.addEventListener('orientationchange', handleViewportResize, { passive: true });
@@ -1972,7 +2436,7 @@
     if (overlay) {
       // 原生 dialog 的关闭（含 Esc / 返回手势 / close()）统一在此清理
       overlay.addEventListener('close', function () {
-        if (!overlay.open) { cleanupReel(); restoreReelFocus(); }
+        if (!overlay.open) finishReelClose();
       });
     }
 

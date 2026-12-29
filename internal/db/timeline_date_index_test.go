@@ -349,6 +349,15 @@ func createPriorIndexSchemaDB(t *testing.T, path string) {
 	}
 }
 
+func assertRedundantPostIndexesAbsent(t *testing.T, d *sql.DB) {
+	t.Helper()
+	var count int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index'
+		AND name IN ('idx_posts_time', 'idx_posts_create_time')`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("redundant post index count = %d, err = %v; want 0", count, err)
+	}
+}
+
 func TestTimelineAndDateIndexesMigrateLegacyDatabase(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "prior-index-schema.db")
 	createPriorIndexSchemaDB(t, path)
@@ -373,10 +382,11 @@ func TestTimelineAndDateIndexesMigrateLegacyDatabase(t *testing.T) {
 				t.Fatalf("%s: index %s SQL = %q, want %q", stage, name, sqlText, fragment)
 			}
 		}
-		// Pre-existing indexes and legacy data must survive the migration.
+		assertRedundantPostIndexesAbsent(t, db)
+		// The remaining indexes and legacy data must survive the migration.
 		for _, name := range []string{
-			"idx_posts_uid", "idx_posts_time", "idx_posts_uid_created_id",
-			"idx_posts_create_time", "idx_media_filename_post_id", "idx_media_image",
+			"idx_posts_uid", "idx_posts_uid_created_id", "idx_media_post_id",
+			"idx_media_filename_post_id", "idx_media_image",
 		} {
 			var found string
 			if err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?`, name).Scan(&found); err != nil {
@@ -441,6 +451,11 @@ func TestTimelineAndDateIndexesMigrateLegacyDatabase(t *testing.T) {
 	posts, total, err := GetTimelinePostsContext(context.Background(), 0, 10)
 	if err != nil || total != 1 || len(posts) != 1 || posts[0].AwemeID != "prior-post" {
 		t.Fatalf("migrated timeline = (%+v, %d, %v), want prior-post/1/nil", posts, total, err)
+	}
+	nickname, userPosts, total, err := GetUserPostsContext(t.Context(), "12345", 0, 10, false)
+	if err != nil || nickname != "北辰" || total != 1 || len(userPosts) != 1 || userPosts[0].AwemeID != "prior-post" ||
+		len(userPosts[0].Media) != 1 || userPosts[0].Media[0].Filename != "prior.png" {
+		t.Fatalf("migrated user posts = (%q, %+v, %d, %v)", nickname, userPosts, total, err)
 	}
 	dates, err := GetDateIndexContext(context.Background(), "12345", false)
 	if err != nil || len(dates) != 1 || dates[0].Date != "2026-11-05" || dates[0].Count != 1 || dates[0].Offset != 0 {
@@ -601,11 +616,11 @@ func BenchmarkDateIndexHeavyUser(b *testing.B) {
 	}
 }
 
-// TestUserPostsQueriesUseExistingCompositeIndexes documents the GET
-// /api/users/:uid check: the COUNT and the DESC/ASC page queries already use
-// the pre-existing indexes and need no new timeline/date-index index.
+// TestUserPostsQueriesUseExistingCompositeIndexes ensures that a fresh
+// database serves the author count and both page orders without the old indexes.
 func TestUserPostsQueriesUseExistingCompositeIndexes(t *testing.T) {
 	openTestDB(t)
+	assertRedundantPostIndexesAbsent(t, DB)
 	seedTimelineDateFixture(t)
 
 	const countQuery = `SELECT COUNT(*) FROM posts WHERE uid = ?`
@@ -614,7 +629,7 @@ func TestUserPostsQueriesUseExistingCompositeIndexes(t *testing.T) {
 	countUsesCovering := false
 	for _, r := range countPlan {
 		countDetails = append(countDetails, r.detail)
-		if strings.Contains(r.detail, "idx_posts_uid") {
+		if strings.Contains(r.detail, "USING COVERING INDEX idx_posts_uid (") {
 			countUsesCovering = true
 		}
 		if strings.HasPrefix(r.detail, "SCAN posts") || strings.Contains(strings.ToLower(r.detail), "temp b-tree") {

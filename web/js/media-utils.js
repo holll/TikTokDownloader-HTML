@@ -30,6 +30,7 @@
       setStatus(status, '网络较慢，正在缓冲…', true);
     });
     video.addEventListener('loadeddata', function () {
+      if (options.externalFrame) return;
       if (options.waitForFrame && typeof video.requestVideoFrameCallback === 'function') {
         setStatus(status, '正在显示首帧…', true);
         video.requestVideoFrameCallback(markFirstFrame);
@@ -43,6 +44,7 @@
       setStatus(status, '视频加载失败，请重试', true);
       if (onError) onError();
     });
+    return markFirstFrame;
   }
 
   function safePlay(video) {
